@@ -525,7 +525,8 @@ void krkrsdl2_prof_emit_and_reset(double window_ms)
 	const unsigned poolB = krkrsdl2_pool_begins();
 	const unsigned poolBig = krkrsdl2_pool_bigbegins();
 	const double per_frame_ms = window_ms / (double)n;
-	KRKRNS_LOG_DEFERRED("[prof] updates=%u loops=%u total=%.1fms/f fps=%.1f | seg ev=%.2f disp=%.2f tick=%.2f wait=%.2f | compose=%.2f surfcopy=%.2f upload=%.2f present=%.2f | upMB/f=%.1f layers=%.1f lpxM=%.2f poolB=%.0f bigB=%.0f",
+	KRKRNS_LOG_DEFERRED("[prof] window=%llu updates=%u loops=%u total=%.1fms/f fps=%.1f | seg ev=%.2f disp=%.2f tick=%.2f wait=%.2f | compose=%.2f surfcopy=%.2f upload=%.2f present=%.2f | upMB/f=%.1f layers=%.1f lpxM=%.2f poolB=%.0f bigB=%.0f",
+		(unsigned long long)krkrsdl2_perf_window_seq(),
 		g_krkrns_prof.update_frames, g_krkrns_prof.loop_frames, per_frame_ms,
 		per_frame_ms > 0.0 ? 1000.0 / per_frame_ms : 0.0,
 		g_krkrns_prof.seg[0] / loop, g_krkrns_prof.seg[1] / loop,
@@ -541,7 +542,8 @@ void krkrsdl2_prof_emit_and_reset(double window_ms)
 	// layers each blend type contributed, in type order 0,1,2,3 (copy/alpha/
 	// additive/...) — the GPU-composite path only implements a subset, so this
 	// says whether it can take a given title's whole frame.
-	KRKRNS_LOG_DEFERRED("[prof] frame: emote prog=%.2f draw=%.2f rb=%.2f lock=%.2f cvt=%.2f meshes=%.0f | notify=%.2f calls=%.1f | blendTypes c0=%.0f c1=%.0f c2=%.0f c3=%.0f c4=%.0f c5=%.0f c6=%.0f c7=%.0f",
+	KRKRNS_LOG_DEFERRED("[prof] window=%llu frame: emote prog=%.2f draw=%.2f rb=%.2f lock=%.2f cvt=%.2f meshes=%.0f | notify=%.2f calls=%.1f | blendTypes c0=%.0f c1=%.0f c2=%.0f c3=%.0f c4=%.0f c5=%.0f c6=%.0f c7=%.0f",
+		(unsigned long long)krkrsdl2_perf_window_seq(),
 		g_krkrns_prof.emote_prog_ms / n, g_krkrns_prof.emote_draw_ms / n,
 		g_krkrns_prof.emote_rb_ms / n, g_krkrns_prof.emote_lock_ms / n,
 		g_krkrns_prof.emote_cvt_ms / n, (double)g_krkrns_prof.emote_meshes / (double)n,

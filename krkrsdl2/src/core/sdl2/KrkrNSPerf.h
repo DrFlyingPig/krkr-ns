@@ -45,6 +45,11 @@ void krkrsdl2_perf_bytes(KrkrNSPerfOp operation, std::uint64_t bytes) noexcept;
 // inert unless the perf marker is present.
 void krkrsdl2_perf_frame_mark() noexcept;
 void krkrsdl2_perf_stall_dump() noexcept;
+// Window correlation: the frame report and the per-op dump are emitted by two
+// different modules, so both tag their line with this counter to prove which
+// ops belong to which [prof] window.
+std::uint64_t krkrsdl2_perf_window_begin() noexcept;
+std::uint64_t krkrsdl2_perf_window_seq() noexcept;
 
 class KrkrNSPerfScope
 {
@@ -78,6 +83,8 @@ inline void krkrsdl2_perf_cache(bool) noexcept {}
 inline void krkrsdl2_perf_bytes(KrkrNSPerfOp, std::uint64_t) noexcept {}
 inline void krkrsdl2_perf_frame_mark() noexcept {}
 inline void krkrsdl2_perf_stall_dump() noexcept {}
+inline std::uint64_t krkrsdl2_perf_window_begin() noexcept { return 0; }
+inline std::uint64_t krkrsdl2_perf_window_seq() noexcept { return 0; }
 class KrkrNSPerfScope
 {
 public:

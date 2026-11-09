@@ -182,9 +182,22 @@ extern "C" void krkrns_zlib_inflate_stats(unsigned long long *calls, unsigned lo
 // the opt-in marker file is present.
 extern "C" void krkrns_vm_opcode_dump();
 #endif
+namespace
+{
+    std::atomic<std::uint64_t> g_windowSeq{0};
+}
+std::uint64_t krkrsdl2_perf_window_begin() noexcept
+{
+    return ++g_windowSeq;
+}
+std::uint64_t krkrsdl2_perf_window_seq() noexcept
+{
+    return g_windowSeq.load(std::memory_order_relaxed);
+}
 void krkrsdl2_perf_report() noexcept
 {
     if (!krkrsdl2_perf_enabled()) return;
+    krkrsdl2_perf_window_begin();
     KrkrNSLogBatch logBatch;
 #ifndef KRKRNS_PERF_TEST
     static char previousPhase[96] = "boot";
@@ -197,7 +210,8 @@ void krkrsdl2_perf_report() noexcept
         std::fclose(file);
     }
     const bool changed = phaseKnown && std::strcmp(phase, previousPhase) != 0;
-    KRKRNS_LOG_DEFERRED("[perf-report] tick=%u phase=%s boundary=%d", SDL_GetTicks(), phase, changed ? 1 : 0);
+    KRKRNS_LOG_DEFERRED("[perf-report] window=%llu tick=%u phase=%s boundary=%d",
+        static_cast<unsigned long long>(krkrsdl2_perf_window_seq()), SDL_GetTicks(), phase, changed ? 1 : 0);
     std::memcpy(previousPhase, phase, sizeof(phase));
     phaseKnown = true;
 #ifdef __SWITCH__
@@ -240,7 +254,8 @@ void krkrsdl2_perf_report() noexcept
             record.n = record.inclusive = record.self = record.bytes = 0;
         }
         if (n || inclusive || bytes)
-            KRKRNS_LOG_DEFERRED("[perf-op] domain=%s name=%s n=%llu inclusive=%.3f self=%.3f bytes=%llu",
+            KRKRNS_LOG_DEFERRED("[perf-op] window=%llu domain=%s name=%s n=%llu inclusive=%.3f self=%.3f bytes=%llu",
+                static_cast<unsigned long long>(krkrsdl2_perf_window_seq()),
                 domain ? "worker" : "main", names[i], static_cast<unsigned long long>(n), inclusive * scale, self * scale,
                 static_cast<unsigned long long>(bytes));
     }
