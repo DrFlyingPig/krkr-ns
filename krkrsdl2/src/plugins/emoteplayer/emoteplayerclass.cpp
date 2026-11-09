@@ -1,4 +1,4 @@
-﻿#include "KrkrNSPaths.h"
+#include "KrkrNSPaths.h"
 #include "ncbind/ncbind.hpp"
 #include "emoteplayerclass.h"
 #include "EmotePlaybackCompletion.h"
@@ -1667,47 +1667,30 @@ namespace
         return enabled;
     }
 
-    // Wall time of the last completed full E-mote draw, measured around the
-    // whole draw() body.  Used to engage the half-rate path automatically on
-    // scenes that are too heavy for 60 Hz (a full-screen animated character
-    // costs 20-35 ms in raster + readback), while leaving light scenes alone.
-    // Exponentially weighted raster+readback cost.  A single expensive frame
-    // (page change, target recreation, a full readback) must not switch the
-    // whole scene to half rate, so the decision uses the average rather than
-    // the last sample; sustained heavy scenes converge above the threshold.
-    double g_emoteDrawCostMs = 0.0;
-    struct EmoteDrawCostGuard
+    // Exponentially weighted glReadPixels cost of the E-mote target, sampled
+    // from the last LockTarget.  This is the signal the half-rate path really
+    // cares about: a wall clock around draw() also counts layer notify and
+    // sibling draws, which made light scenes look heavy and wrongly halved the
+    // animation.  A single expensive frame (page change, target recreation)
+    // must not switch the whole scene, so the average of the last ~10 frames
+    // is compared against the threshold.
+    double g_emoteReadbackEmaMs = 0.0;
+    void EmoteSampleReadbackCost()
     {
-        Uint64 start = SDL_GetPerformanceCounter();
-        bool stopped = false;
-        void Stop()
-        {
-            if (stopped) return;
-            stopped = true;
-            const Uint64 now = SDL_GetPerformanceCounter();
-            const Uint64 freq = SDL_GetPerformanceFrequency();
-            if (freq)
-            {
-                const double sample = double(now - start) * 1000.0 / double(freq);
-                g_emoteDrawCostMs = g_emoteDrawCostMs * 0.9 + sample * 0.1;
-            }
-        }
-        ~EmoteDrawCostGuard() { Stop(); }
-    };
-    // Skip every other frame when either the marker forces it or the previous
-    // frame was expensive.  The marker stays as an A/B switch; the automatic
-    // path only triggers above kHeavyMs, which no measured light scene reaches.
-    // Opt-in: the wall clock around draw() also sees work that is not E-mote
-    // raster (layer notify, sibling draws), so on light scenes it can read far
-    // above the raster cost the profile reports.  Until that signal is trusted,
-    // automatic half rate only runs with emote-halfrate-auto.txt present;
-    // emote-halfrate.txt still forces it unconditionally for A/B runs.
+        const double sample = krkrsdl2_prof_emote_lock_last();
+        g_emoteReadbackEmaMs = g_emoteReadbackEmaMs * 0.9 + sample * 0.1;
+    }
     bool EmoteHalfRateAutoEnabled()
     {
         static tjs_int frames = 0;
         static bool enabled = false;
         if ((frames++ % 30) == 0)
         {
+            // Opt-in: krkrsdl2_prof_emote_lock_last() also spans the whole
+            // LockTarget, so scene changes and target recreation push it far
+            // above the raster cost the profile averages (measured 62 ms while
+            // the profile showed 1.3-4.4 ms).  Until the sample is per-call
+            // raster only, automatic half rate stays behind a marker.
             FILE* marker = std::fopen("sdmc:/switch/KRKR-ns/emote-halfrate-auto.txt", "rb");
             enabled = marker != nullptr;
             if (marker != nullptr)
@@ -1717,10 +1700,10 @@ namespace
     }
     bool EmoteFrameShouldHalfRate()
     {
-        constexpr double kHeavyMs = 12.0;
+        constexpr double kHeavyMs = 8.0;
         if (EmoteRedundantDrawDisabled()) return false;
         if (EmoteHalfRateEnabled()) return true;
-        return EmoteHalfRateAutoEnabled() && g_emoteDrawCostMs > kHeavyMs;
+        return EmoteHalfRateAutoEnabled() && g_emoteReadbackEmaMs > kHeavyMs;
     }
 
     inline uint64_t EmoteHashMix(uint64_t h, uint64_t value)
@@ -1858,12 +1841,12 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         {
             static unsigned skipped = 0;
             if (skipped <= 1 || (++skipped % 120) == 0)
-                TVPConsoleLog("[emote] half-rate raster active (skipped=%u cost=%.1fms)",
-                    skipped, g_emoteDrawCostMs);
+                TVPConsoleLog("[emote] half-rate raster active (skipped=%u readback=%.1fms)",
+                    skipped, g_emoteReadbackEmaMs);
             return;
         }
     }
-    EmoteDrawCostGuard drawCostGuard;
+    EmoteSampleReadbackCost(); // previous frame's readback feeds the half-rate gate
 #endif
     krkrsdl2_prof_emote_draw_call(); // KRKR-ns: draw call rate
     // Upstream draws unconditionally; only progress() stops advancing when
@@ -1962,11 +1945,6 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
                 tTVPRect dirtyRect;
                 const bool updated = CopyRenderTargetToLayer(renderer, target, ths,
                                                              _width, _height, &dirtyRect);
-                // Cost of raster + readback only: notify drives the game's
-                // continuous handler, whose script time must not be mistaken for
-                // E-mote cost (that made the half-rate path engage in light
-                // scenes whenever a script event happened to land in the frame).
-                drawCostGuard.Stop();
                 if (updated && !dirtyRect.is_empty())
                     ths->Update(dirtyRect);
             }

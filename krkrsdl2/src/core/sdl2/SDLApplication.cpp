@@ -1,4 +1,4 @@
-#include "KrkrNSPaths.h"
+﻿#include "KrkrNSPaths.h"
 /* SPDX-License-Identifier: MIT */
 #include "KrkrNSPaths.h"
 /* Copyright (c) Kirikiri SDL2 Developers */
@@ -462,9 +462,17 @@ void krkrsdl2_prof_emote_readback(double ms)
 	g_krkrns_prof.emote_rb_ms += ms;
 }
 
+std::atomic<double> g_krkrns_emote_lock_last_ms{0.0};
+
 void krkrsdl2_prof_emote_lock(double ms)
 {
 	g_krkrns_prof.emote_lock_ms += ms;
+	g_krkrns_emote_lock_last_ms.store(ms, std::memory_order_relaxed);
+}
+
+double krkrsdl2_prof_emote_lock_last()
+{
+	return g_krkrns_emote_lock_last_ms.load(std::memory_order_relaxed);
 }
 
 void krkrsdl2_prof_emote_convert(double ms)

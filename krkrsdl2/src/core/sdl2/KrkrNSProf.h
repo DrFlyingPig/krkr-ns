@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+﻿/* SPDX-License-Identifier: MIT */
 /* KRKR-ns: lightweight per-frame profiling accumulators (Phase 0 baseline).
  *
  * Counters are fed from four places and printed as one [prof] line every N
@@ -47,6 +47,7 @@ extern void krkrsdl2_prof_emote_progress(double ms);
 extern void krkrsdl2_prof_emote_draw(double ms);
 extern void krkrsdl2_prof_emote_readback(double ms);
 extern void krkrsdl2_prof_emote_lock(double ms);    // GPU->CPU readback (glReadPixels)
+extern double krkrsdl2_prof_emote_lock_last();      // duration of the most recent readback
 extern void krkrsdl2_prof_emote_convert(double ms); // RGBA->BGRA convert + change compare
 extern void krkrsdl2_prof_emote_mesh();
 /* One NotifyBitmapCompleted call: the engine's per-layer presentation, inside
@@ -107,6 +108,7 @@ static inline void krkrsdl2_prof_emote_progress(double ms) {}
 static inline void krkrsdl2_prof_emote_draw(double ms) {}
 static inline void krkrsdl2_prof_emote_readback(double ms) {}
 static inline void krkrsdl2_prof_emote_lock(double ms) {}
+static inline double krkrsdl2_prof_emote_lock_last() { return 0.0; }
 static inline void krkrsdl2_prof_emote_convert(double ms) {}
 static inline void krkrsdl2_prof_emote_mesh() {}
 static inline void krkrsdl2_prof_notify(double ms, int blend_type) {}
