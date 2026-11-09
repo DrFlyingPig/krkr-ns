@@ -112,5 +112,21 @@ if [ "$DO_EMU_COPY" = 1 ]; then
   cp -r compat-patches/system/. "$EMU_PATCH/"
 fi
 
+# Keep the symbol-carrying ELF next to each build so a guest crash dump can be
+# symbolized later.  The .elf is ~100 MB, so store it gzipped and retain the
+# three newest copies; out/elf/index.txt maps build time to the NRO hash.
+mkdir -p out/elf
+TS=$(date +%Y%m%d-%H%M%S)
+ELF_SRC="build-switch/krkrsdl2-patched.elf"
+if [ -f "$ELF_SRC" ]; then
+  gzip -9 -c "$ELF_SRC" > "out/elf/krkrsdl2-$TS.elf.gz"
+  cp -f "out/elf/krkrsdl2-$TS.elf.gz" "out/elf/krkrsdl2-latest.elf.gz"
+  NRO_HASH=$(sha256sum "$NRO" | cut -d' ' -f1)
+  echo "$TS nro_sha256=$NRO_HASH nro_bytes=$(stat -c%s "$NRO") elf=krkrsdl2-$TS.elf.gz" >> out/elf/index.txt
+  ls -1t out/elf/krkrsdl2-2*.elf.gz 2>/dev/null | tail -n +4 | while read -r old; do
+    rm -f "$old"
+  done
+  echo "== archived ELF: out/elf/krkrsdl2-$TS.elf.gz =="
+fi
 echo "== done: $NRO =="
 ls -la "$NRO"
