@@ -17,6 +17,8 @@
 // Implemented in core/sdl2/SwitchHeap.cpp: reports how much memory the
 // size-classed pool currently holds, so hardware logs can attribute usage.
 extern "C" void KrkrNSSwitchHeapStats(size_t *, size_t *, int *);
+// Attribution of the same heap by allocation call site (heap-top.txt enables it).
+extern "C" void KrkrNSSwitchHeapDumpCallers();
 #endif
 
 static std::atomic<size_t> TVPBitmapLiveBytes{0};
@@ -58,6 +60,7 @@ void tTVPBitmapBitsAlloc::LogMemory(const char *reason, size_t requested)
 		TVPBitmapLiveCount.load(std::memory_order_relaxed),
 		heap.uordblks, heap.fordblks, heap.arena, heap.keepcost,
 		tlsfActive, tlsfReserved, tlsfChunks);
+	KrkrNSSwitchHeapDumpCallers();
 #endif
 }
 

@@ -100,6 +100,61 @@ std::atomic<bool> gHeapAudit{false};
 // the live set; their verdicts would be false positives.
 std::atomic<uint32_t> gAuditStartSeq{0};
 
+// Live bytes grouped by allocation call site.  The per-configuration heap totals
+// say how much is held but not by whom, so attribute it before optimising memory.
+// Fixed table in .bss: this runs inside the allocator and must never allocate.
+// Off unless heap-top.txt exists; the marker is read once (see below).
+std::atomic<bool> gHeapTop{false};
+constexpr size_t kCallerSlots = 1024;
+struct CallerStat
+{
+    const void *caller;
+    size_t bytes;
+    size_t count;
+};
+CallerStat gCallerStats[kCallerSlots];
+
+size_t CallerSlot(const void *caller)
+{
+    uintptr_t value = reinterpret_cast<uintptr_t>(caller) >> 2;
+    value ^= value >> 13;
+    value *= 0x9E3779B97F4A7C15ull;
+    value ^= value >> 29;
+    return static_cast<size_t>(value) & (kCallerSlots - 1);
+}
+
+void AddCallerLocked(const void *caller, size_t bytes, bool add)
+{
+    if (!caller || !gHeapTop.load(std::memory_order_relaxed)) return;
+    const size_t base = CallerSlot(caller);
+    for (size_t probe = 0; probe < kCallerSlots; ++probe)
+    {
+        CallerStat &slot = gCallerStats[(base + probe) & (kCallerSlots - 1)];
+        if (slot.caller == caller)
+        {
+            if (add)
+            {
+                slot.bytes += bytes;
+                ++slot.count;
+            }
+            else
+            {
+                slot.bytes = slot.bytes > bytes ? slot.bytes - bytes : 0;
+                if (slot.count) --slot.count;
+            }
+            return;
+        }
+        if (!slot.caller)
+        {
+            if (!add) return;
+            slot.caller = caller;
+            slot.bytes = bytes;
+            slot.count = 1;
+            return;
+        }
+    }
+}
+
 // The marker is read once, from engine startup (KrkrNSSwitchHeapInit below),
 // never from inside the allocator: fopen() allocates, and doing that while gLock
 // is held deadlocked the first release build.
@@ -110,6 +165,12 @@ extern "C" void KrkrNSSwitchHeapInit()
         std::fclose(marker);
         gAuditStartSeq.store(gAllocSequence, std::memory_order_relaxed);
         gHeapAudit.store(true, std::memory_order_relaxed);
+    }
+    if (FILE *marker = std::fopen("sdmc:/switch/KRKR-ns/heap-top.txt", "rb"))
+    {
+        std::fclose(marker);
+        gHeapTop.store(true, std::memory_order_relaxed);
+        KRKRNS_LOG("[heap-top] call-site accounting enabled");
     }
 }
 
@@ -178,6 +239,7 @@ void *AllocateLocked(size_t size, void *caller = nullptr)
     header->allocCaller = caller ? caller : __builtin_return_address(0);
     header->allocSeq = ++gAllocSequence;
     header->allocThread = 0;
+    AddCallerLocked(header->allocCaller, size, true);
     void *payload = static_cast<unsigned char *>(block) + kHeaderBytes;
     if (HeapAuditEnabled())
     {
@@ -372,6 +434,7 @@ extern "C" void __wrap_free(void *pointer)
                 LiveErase(pointer);
             }
             header->magic = 0;
+            AddCallerLocked(header->allocCaller, freedSize, false);
             tlsf_free(gPool, header);
             if (audit) RememberFreed(pointer, freedSize, freeCaller);
             return;
@@ -465,7 +528,19 @@ extern "C" void *__wrap_calloc(size_t count, size_t size)
     if (count == 0 || size == 0) return __wrap_malloc(1);
     if (count > SIZE_MAX / size) return nullptr;
     const size_t total = count * size;
-    void *result = __wrap_malloc(total);
+    // Allocate through the same path as malloc so the call-site table keeps the
+    // caller of calloc (going through __wrap_malloc recorded this wrapper).
+    void *result = nullptr;
+    if (UseSystemAllocator())
+    {
+        result = __real_malloc(total);
+    }
+    else
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        result = AllocateLocked(total, __builtin_return_address(0));
+        if (!result) result = __real_malloc(total);
+    }
     if (result) std::memset(result, 0, total);
     return result;
 }
@@ -490,12 +565,106 @@ extern "C" void *__wrap_realloc(void *pointer, size_t size)
             if (!grown) return nullptr;
             std::memcpy(grown, pointer, previous);
             header->magic = 0;
+            AddCallerLocked(header->allocCaller, previous, false);
             tlsf_free(gPool, header);
             return grown;
         }
     }
     return __real_realloc(pointer, size);
 }
+
+// Reports the largest live allocation call sites, largest first.  The printed
+// offset is relative to AllocateLocked in this file: add the ELF address of that
+// function (nm build-switch/krkrsdl2.elf | grep AllocateLocked) to get an
+// argument addr2line can resolve.  Entries are copied under the lock and logged
+// outside it, because logging from inside the allocator has deadlocked before.
+extern "C" void KrkrNSSwitchHeapDumpCallers()
+{
+    if (!gHeapTop.load(std::memory_order_relaxed)) return;
+    constexpr size_t kTop = 8;
+    struct TopEntry
+    {
+        const void *caller;
+        size_t bytes;
+        size_t count;
+    };
+    TopEntry top[kTop] = {};
+    size_t found = 0;
+    size_t total = 0;
+    {
+        std::lock_guard<std::mutex> lock(gLock);
+        for (const CallerStat &slot : gCallerStats)
+        {
+            total += slot.bytes;
+            if (!slot.bytes) continue;
+            for (size_t i = 0; i < kTop; ++i)
+            {
+                if (slot.bytes <= top[i].bytes) continue;
+                for (size_t j = kTop - 1; j > i; --j) top[j] = top[j - 1];
+                top[i] = TopEntry{slot.caller, slot.bytes, slot.count};
+                if (found < kTop) ++found;
+                break;
+            }
+        }
+    }
+    const uintptr_t anchor = reinterpret_cast<uintptr_t>(&AllocateLocked);
+    KRKRNS_LOG("[heap-top] sites=%zu total=%.1fMiB", found, double(total) / 1048576.0);
+    for (size_t i = 0; i < found; ++i)
+    {
+        KRKRNS_LOG("[heap-top] #%zu bytes=%.1fMiB count=%zu off=+0x%llx", i,
+            double(top[i].bytes) / 1048576.0, top[i].count,
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(top[i].caller) - anchor));
+    }
+}
+
+// The first call-site report put 334 MiB on operator new(unsigned long): the
+// libstdc++ definition of it calls malloc, so the recorded return address pointed
+// at the C++ runtime instead of at the engine code that asked for the memory.
+// Replacing the global allocation functions keeps the caller visible; they use
+// exactly the same path as the malloc wrapper above.
+namespace
+{
+void *AllocateFor(size_t size, void *caller)
+{
+    if (size == 0) size = 1;
+    if (UseSystemAllocator()) return __real_malloc(size);
+    std::lock_guard<std::mutex> lock(gLock);
+    void *result = AllocateLocked(size, caller);
+    if (result) return result;
+    return __real_malloc(size);
+}
+} // namespace
+
+void *operator new(std::size_t size)
+{
+    void *result = AllocateFor(size, __builtin_return_address(0));
+    if (!result) throw std::bad_alloc();
+    return result;
+}
+
+void *operator new[](std::size_t size)
+{
+    void *result = AllocateFor(size, __builtin_return_address(0));
+    if (!result) throw std::bad_alloc();
+    return result;
+}
+
+void *operator new(std::size_t size, const std::nothrow_t &) noexcept
+{
+    return AllocateFor(size, __builtin_return_address(0));
+}
+
+void *operator new[](std::size_t size, const std::nothrow_t &) noexcept
+{
+    return AllocateFor(size, __builtin_return_address(0));
+}
+
+void operator delete(void *pointer) noexcept { __wrap_free(pointer); }
+void operator delete[](void *pointer) noexcept { __wrap_free(pointer); }
+void operator delete(void *pointer, std::size_t) noexcept { __wrap_free(pointer); }
+void operator delete[](void *pointer, std::size_t) noexcept { __wrap_free(pointer); }
+void operator delete(void *pointer, const std::nothrow_t &) noexcept { __wrap_free(pointer); }
+void operator delete[](void *pointer, const std::nothrow_t &) noexcept { __wrap_free(pointer); }
 
 // Diagnostics for the periodic memory line and for hardware comparison.
 extern "C" void KrkrNSSwitchHeapStats(size_t *reserved, size_t *chunks, int *active)
