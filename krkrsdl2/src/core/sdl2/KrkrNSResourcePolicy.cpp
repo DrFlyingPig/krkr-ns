@@ -16,6 +16,9 @@ namespace
 std::atomic<bool> softwareComposition{true};
 // Hybrid mode: composition stays on the CPU, the E-mote raster may use the GPU.
 std::atomic<bool> emoteGpuAllowed{false};
+// Full GPU composition is the only mode where the SDL compositor owns the
+// frame, so it is also a precondition for sampling E-mote's GL target.
+std::atomic<bool> fullGpuComposition{false};
 std::atomic<unsigned> frameRate{60};
 
 struct ResourcePolicy
@@ -101,6 +104,22 @@ bool krkrsdl2_emote_gpu_allowed() noexcept
     return emoteGpuAllowed.load(std::memory_order_acquire);
 }
 
+bool krkrsdl2_emote_direct() noexcept
+{
+    // Sampling E-mote's render target from the compositor needs full GPU
+    // composition (otherwise the CPU path composites layer pixels that the
+    // direct mode never writes) plus the opt-in marker.
+    if (!fullGpuComposition.load(std::memory_order_acquire)) return false;
+    static const bool enabled = [] {
+        FILE* marker = fopen(KRKRNS_BASE_A "/emote-direct.txt", "rb");
+        if (!marker) return false;
+        fclose(marker);
+        KRKRNS_LOG("[emote] direct composition requested (emote-direct.txt)");
+        return true;
+    }();
+    return enabled;
+}
+
 unsigned krkrsdl2_resource_policy_frame_rate() noexcept
 {
     return frameRate.load(std::memory_order_acquire);
@@ -112,6 +131,7 @@ void krkrsdl2_resource_policy_select_renderer(const char* native_game_dir) noexc
     // its render manager. Finished SDL texture display remains common to both.
     softwareComposition.store(true, std::memory_order_release);
     emoteGpuAllowed.store(false, std::memory_order_release);
+    fullGpuComposition.store(false, std::memory_order_release);
     frameRate.store(60, std::memory_order_release);
     try {
         const auto settings = ReadReferenceRendererSettings(native_game_dir);
@@ -143,20 +163,63 @@ void krkrsdl2_resource_policy_select_renderer(const char* native_game_dir) noexc
             rendererSource = "renderer-gl.txt";
         }
 
+        // Per-game opt-in list:   sdmc:/switch/KRKR-ns/gpu-compose-games.txt
+        // One game folder name per line; '#' starts a comment.  A title whose
+        // full GPU composition has been measured on this console is listed
+        // here, which keeps unverified titles (and their shipped
+        // renderer=opengl preferences) on the proven hybrid path.
+        const bool listedForGpu = [native_game_dir]() -> bool {
+            if (native_game_dir == nullptr) return false;
+            std::string path(native_game_dir);
+            while (!path.empty() && (path.back() == '/' || path.back() == '\\'))
+                path.pop_back();
+            const std::size_t slash = path.find_last_of("/\\");
+            const std::string folder = slash == std::string::npos
+                ? path : path.substr(slash + 1);
+            if (folder.empty()) return false;
+            FILE* list = std::fopen(KRKRNS_BASE_A "/gpu-compose-games.txt", "rb");
+            if (!list) return false;
+            char line[160];
+            bool found = false;
+            while (std::fgets(line, sizeof(line), list) != nullptr)
+            {
+                std::string entry(line);
+                const std::size_t start = entry.find_first_not_of(" \t\r\n");
+                if (start == std::string::npos) continue;
+                const std::size_t end = entry.find_last_not_of(" \t\r\n");
+                entry = entry.substr(start, end - start + 1);
+                if (entry.empty() || entry[0] == '#') continue;
+                if (entry == folder) { found = true; break; }
+            }
+            std::fclose(list);
+            if (found)
+                KRKRNS_LOG("[renderer] full GPU composition listed for game '%s'",
+                    folder.c_str());
+            return found;
+        }();
+
         // Stripe splitting matches the reference per-renderer, so it must follow
         // the effective composition, not the raw preference string.
-        // 2026-11-07: only the explicit renderer-gl.txt marker raises the full
-        // GPU compositor.  A title's own Kirikiroid2Preference.xml frequently
-        // ships renderer=opengl (that is the reference renderer's name for its
-        // standard renderer), and the GPU compositor is still experimental: on
-        // LimeLight_lj it first froze the session and later crashed the emulator.
-        // Such titles keep the proven hybrid path instead.
-        const bool fullGpu = renderer == "opengl" && rendererSource == "renderer-gl.txt";
+        // 2026-11-07: only the explicit renderer-gl.txt marker or a game listed
+        // in gpu-compose-games.txt raises the full GPU compositor.  A title's
+        // own Kirikiroid2Preference.xml frequently ships renderer=opengl (that
+        // is the reference renderer's name for its standard renderer), and the
+        // GPU compositor is still experimental: on LimeLight_lj it first froze
+        // the session and later crashed the emulator.  Such titles keep the
+        // proven hybrid path instead.
+        if (listedForGpu)
+        {
+            renderer = "opengl";
+            rendererSource = "gpu-compose-games.txt";
+        }
+        const bool fullGpu = listedForGpu ||
+            (renderer == "opengl" && rendererSource == "renderer-gl.txt");
         krkrsdl2_apply_reference_split_settings(!fullGpu);
 
         if (fullGpu) {
             softwareComposition.store(false, std::memory_order_release);
             emoteGpuAllowed.store(true, std::memory_order_release);
+            fullGpuComposition.store(true, std::memory_order_release);
             KRKRNS_LOG("[renderer] renderer=opengl source=%s; full GPU composition",
                 rendererSource.c_str());
         } else if (renderer == "opengl") {

@@ -286,6 +286,21 @@ private:
     // transform
     void updateTransMat();
     void ResetDrawArea(tjs_int width, tjs_int height);
+    // KRKR-ns redundant-frame guard.  The caller drives progress() every frame and
+    // progress() flips _pipoVal so draw() runs even while a finite motion sits
+    // clamped on its last frame.  When the animation clock, the active motion, the
+    // render targets and the stage size are all unchanged, re-rendering and reading
+    // the result back yields exactly the same pixels, so the frame is skipped and
+    // the layer keeps its previous content.  A forced repaint every
+    // kDrawSkipRefresh frames bounds any drift.
+    bool ShouldSkipRedundantDraw(void* target, void* maskTarget, tjs_int width, tjs_int height);
+    uint64_t drawSkipSignature = 0;
+    bool drawSkipHasSignature = false;
+    void* drawSkipTarget = nullptr;
+    void* drawSkipMaskTarget = nullptr;
+    tjs_int drawSkipWidth = 0, drawSkipHeight = 0;
+    tjs_int drawSkipRun = 0;
+    tjs_int drawSkipStats = 0;
     // Drops the owner-allocated render targets (stop / destructor): a stopped
     // player must not keep two 11 MB surfaces alive.
     void ReleaseDrawTargets();

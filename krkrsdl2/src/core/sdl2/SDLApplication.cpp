@@ -3460,6 +3460,13 @@ void TVPWindowWindow::TickBeat()
 				// __SWITCH__ guards so the upload gate below compiles on
 				// every platform (always false off-Switch).
 				bool gpuPresented = false;
+				// Set when this frame must reach the texture even though the
+				// SDL texture is considered content-valid (static picture
+				// healing, first frame, forced full refresh).
+				bool forceTextureUpload = false;
+				// Shadow validity across frames: reset as soon as anything other
+				// than the CPU upload writes the window texture.
+				static bool fShadowTrusted = false;
 #ifdef __SWITCH__
 				if (!this->texture && this->renderer)
 				{
@@ -3558,10 +3565,20 @@ const int sw = this->surface->w;
 								// second (60 frames) instead of lingering as
 								// stale streaks.
 								static Uint32 fFullNetCounter = 0;
+								// The shadow is only meaningful for as long as the
+								// window texture was written exclusively by this
+								// upload path. A GPU composited frame (resident
+								// canvas, GPU scene) or a cursor overlay writes the
+								// texture without touching uploadShadow, so the next
+								// CPU frame must NOT trust the diff: it re-uploads
+								// the whole surface instead. Without this the title
+								// screen (GPU composited while the CPU surface is
+								// blank) received full width white bands where a
+								// single row happened to change.
 								const bool fullRefresh =
-									(++fFullNetCounter % 60) == 1;
+									(++fFullNetCounter % 300) == 1;
 								const bool shadowValid =
-									!frameFull && !fullRefresh &&
+									!frameFull && !fullRefresh && fShadowTrusted &&
 									this->uploadShadowW == sw &&
 									this->uploadShadowH == sh &&
 									this->uploadShadow.size() == size_t(sw) * size_t(sh);
@@ -3584,12 +3601,56 @@ const int sw = this->surface->w;
 								// skip the upload entirely.
 								rect = (top < 0) ? SDL_Rect{0, 0, 0, 0}
 								                 : SDL_Rect{0, top, sw, bottom - top};
+								// Band uploads were leaving full-width white
+								// streaks on the title screen. Capture the CPU
+								// surface at the moment such a band is sent so
+								// the question "is the compose output white, or
+								// is the upload wrong" is answerable from data.
+								static const bool fDumpBands = [] {
+									FILE* f = fopen(KRKRNS_BASE_A "/surface-dump.txt", "rb");
+									if (f) { fclose(f); return true; }
+									return false;
+								}();
+								static int fDumpBandsLeft = fDumpBands ? 6 : 0;
+								static int fBandLogsLeft = fDumpBands ? 40 : 0;
+								// Only the narrow bands are suspect: a full-frame
+								// band is just the normal first upload.
+								const int bandHeight = bottom - top;
+								if (fBandLogsLeft > 0 && top >= 0 && bandHeight <= 400)
+								{
+									--fBandLogsLeft;
+									// Is the compose output itself white inside the
+									// band, or does it hold the artwork that the
+									// texture is missing?
+									const auto* band = static_cast<const uint32_t*>(this->surface->pixels) +
+										size_t(top) * size_t(sw);
+									size_t whitePixels = 0, sampled = 0;
+									for (int y = 0; y < bandHeight; ++y)
+										for (int x = 0; x < sw; x += 16)
+										{
+											const uint32_t v = band[size_t(y) * size_t(sw) + size_t(x)];
+											++sampled;
+											if ((v & 0x00F8F8F8u) == 0x00F8F8F8u) ++whitePixels;
+										}
+									int saved = -1;
+									if (fDumpBandsLeft > 0)
+									{
+										--fDumpBandsLeft;
+										char dumpPath[160];
+										snprintf(dumpPath, sizeof(dumpPath),
+											KRKRNS_BASE_A "/surface-band-%d.bmp", 6 - fDumpBandsLeft);
+										saved = SDL_SaveBMP(this->surface, dumpPath);
+									}
+									KRKRNS_LOG("[win] diff band top=%d bottom=%d h=%d white=%zu/%zu dumped=%d",
+										top, bottom, bandHeight, whitePixels, sampled, saved == 0);
+								}
 							}
 							else
 							{
 								// First frame / size change / forced mode:
 								// upload everything and (re)build the shadow.
 								rect = SDL_Rect{0, 0, sw, sh};
+								forceTextureUpload = true;
 								if (frameFull)
 								{
 									// Full-frame mode can skip the rows no present
@@ -3677,6 +3738,7 @@ const int sw = this->surface->w;
 #ifdef __SWITCH__
 						if (!gpuPresented)
 						{
+							fShadowTrusted = false;
 							if (this->bitmapCompletion && this->bitmapCompletion->ResidentTexture()) {
 								// The completed target is already GPU-resident. Only
 								// the final quad samples it; no readback or re-upload.
@@ -3695,7 +3757,7 @@ const int sw = this->surface->w;
 								KrkrNSPerfScope perfUpload(KrkrNSPerfOp::TextureUpload);
 								uploadResult = this->textureUploadState.Upload(this->renderer,
 									this->texture, this->surface, rect,
-									surfaceWritten || !fullFrameUploadMode || krkrsdl2_glc_enabled());
+									surfaceWritten || !fullFrameUploadMode || krkrsdl2_glc_enabled() || forceTextureUpload);
 								if (uploadResult == 0 && rect.w > 0 && rect.h > 0) {
 									uploadBytes = static_cast<std::uint64_t>(rect.w) * rect.h * 4;
 									if (this->bitmapCompletion) this->bitmapCompletion->DidCPUUpload();
@@ -3718,10 +3780,13 @@ const int sw = this->surface->w;
 						// Record what the GPU now holds. Rows outside `rect`
 						// are unchanged by definition, so only the uploaded
 						// band needs copying.
+						if (gpuPresented)
+							fShadowTrusted = false;
 						if (!gpuPresented &&
 							this->uploadShadow.size() == size_t(this->surface->w) * size_t(this->surface->h) &&
 							rect.w > 0 && rect.h > 0)
 						{
+							fShadowTrusted = true;
 							const size_t rowBytes = size_t(this->surface->w) * 4;
 							std::memcpy(this->uploadShadow.data() + size_t(rect.y) * size_t(this->surface->w),
 								static_cast<const uint8_t*>(this->surface->pixels) + size_t(rect.y) * rowBytes,
@@ -3751,6 +3816,45 @@ const int sw = this->surface->w;
 								windowStart = now;
 								KRKRNS_LOG("[win] frame profile: upload=%.2fms window=%.1fms",
 									(now - uploadStart) * 1000.0 / freq, window);
+#ifdef __SWITCH__
+								// Periodic surface dump (surface-dump.txt) so the
+								// CPU compose output can be inspected on a screen
+								// that shows band artifacts but never uploads a
+								// narrow band again (static title screen).
+								{
+									static const bool fDumpNow = [] {
+										FILE* f = fopen(KRKRNS_BASE_A "/surface-dump.txt", "rb");
+										if (f) { fclose(f); return true; }
+										return false;
+									}();
+									static int fDumpOnDemand = 0;
+									static int fDumpStateLogsLeft = fDumpNow ? 60 : 0;
+									if (fDumpNow && this->surface)
+									{
+										if (fDumpStateLogsLeft > 0)
+										{
+											--fDumpStateLogsLeft;
+											KRKRNS_LOG("[win] own gpuPresented=%d resident=%d uploadRect=%d,%d+%dx%d upload=%d",
+												gpuPresented ? 1 : 0,
+												(this->bitmapCompletion && this->bitmapCompletion->ResidentTexture()) ? 1 : 0,
+												rect.x, rect.y, rect.w, rect.h, uploadResult);
+										}
+										FILE* once = fopen(KRKRNS_BASE_A "/surface-dump-once.txt", "rb");
+										if (once)
+										{
+											fclose(once);
+											remove(KRKRNS_BASE_A "/surface-dump-once.txt");
+											++fDumpOnDemand;
+											char dumpPath[160];
+											snprintf(dumpPath, sizeof(dumpPath),
+												KRKRNS_BASE_A "/surface-once-%d.bmp", fDumpOnDemand);
+											const int saved = SDL_SaveBMP(this->surface, dumpPath);
+											KRKRNS_LOG("[win] surface dump on demand %s saved=%d band=%d,%d+%d",
+												dumpPath, saved == 0, rect.x, rect.y, rect.h);
+										}
+									}
+								}
+#endif
 								krkrsdl2_prof_emit_and_reset(window);
 							}
 						}

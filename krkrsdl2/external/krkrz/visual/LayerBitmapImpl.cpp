@@ -573,9 +573,10 @@ krkrns::BitmapView tTVPBitmap::GetGPUView() const
 	auto* row0 = static_cast<std::uint8_t*>(Bits ? Bits : const_cast<void*>(LoadedSource.PeekCPUBuffer()));
 	if (row0 && Height > 0)
 		row0 += static_cast<std::size_t>(Height - 1) * PitchBytes;
+	const unsigned directTexture = GetGPUDirectTexture();
 	return {this, GPUStorageSerial, CPUVersion, row0,
 		Width, Height, PitchStep, static_cast<int>(GetBPP()), CPUBufferExposed,
-		&GPUWriteTracked, LoadedSource};
+		&GPUWriteTracked, LoadedSource, directTexture, directTexture != 0};
 }
 
 bool tTVPBitmap::PromoteLoadedSource()

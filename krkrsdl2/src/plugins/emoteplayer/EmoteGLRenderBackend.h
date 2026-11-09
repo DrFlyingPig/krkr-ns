@@ -63,6 +63,11 @@ public:
     // retired window referenced, and the next session's window creation then
     // blocks (observed as a hang right after "drop plugin-side session caches").
     void ReleaseContextForSessionEnd() noexcept;
+    // E-mote direct composition: the GL name of a target's texture, so the
+    // compose context (same share group) can sample it instead of receiving a
+    // readback.  Returns 0 when the context is not shared or the target is
+    // unknown.
+    unsigned TargetTextureName(void* target) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

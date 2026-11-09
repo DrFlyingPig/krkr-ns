@@ -331,7 +331,8 @@ static bool UploadBitmap(const void* bmp, int w, int h, int pitch,
 static void DrawQuad(int dstX, int dstY, int dstW, int dstH,
                      int srcX, int srcY, int srcW, int srcH,
                      int texW, int texH, float opa, float rgbMul,
-                     int tw = 0, int th = 0, bool swapRGB = true)
+                     int tw = 0, int th = 0, bool swapRGB = true,
+                     bool flipV = false)
 {
     if (tw <= 0 || th <= 0) { tw = gComposeW; th = gComposeH; }
     if (tw <= 0 || th <= 0) return;
@@ -345,13 +346,18 @@ static void DrawQuad(int dstX, int dstY, int dstW, int dstH,
     const float v0 = (float)srcY / texH;
     const float u1 = (float)(srcX + srcW) / texW;
     const float v1 = (float)(srcY + srcH) / texH;
+    // flipV: source row order is inverted relative to the destination
+    // (GL render-target textures are addressed bottom-up, the compose FBO is
+    // drawn top-down).  Only the E-mote direct path needs this.
+    const float vu0 = flipV ? v1 : v0;
+    const float vu1 = flipV ? v0 : v1;
     const float verts[24] = {
-        x0, y0, u0, v0,
-        x1, y0, u1, v0,
-        x1, y1, u1, v1,
-        x0, y0, u0, v0,
-        x1, y1, u1, v1,
-        x0, y1, u0, v1,
+        x0, y0, u0, vu0,
+        x1, y0, u1, vu0,
+        x1, y1, u1, vu1,
+        x0, y0, u0, vu0,
+        x1, y1, u1, vu1,
+        x0, y1, u0, vu1,
     };
     gl.BindBuffer(GL_ARRAY_BUFFER, gVbo);
     gl.BufferData(GL_ARRAY_BUFFER, sizeof(verts), verts, GL_STREAM_DRAW);
@@ -1159,6 +1165,69 @@ bool krkrsdl2_glc_gpuonly()
     return gMode == 5 && gFrameActive;
 }
 
+/* ---- E-mote direct composition -----------------------------------------
+ * The E-mote render target is a GL texture inside the compose context's share
+ * group (see EmoteGLRenderBackend), so its pixels never have to be read back
+ * to the CPU.  D3DAdaptor::captureCanvas registers the layer's CPU pixel span
+ * (the same pointer NotifyBitmapCompleted later hands to glc_layer) against
+ * that texture; the presentation quad then samples the texture and the CPU
+ * mirror stays untouched.
+ *
+ * Opt-in: gpu-composite.txt + emote-direct.txt. */
+namespace
+{
+struct EmoteTextureBinding
+{
+    const unsigned char* base = nullptr;
+    std::size_t span = 0;
+    unsigned texture = 0;
+    int width = 0, height = 0;
+};
+EmoteTextureBinding gEmoteBinding;
+bool gEmoteBindingValid = false;
+} // namespace
+
+bool krkrsdl2_glc_emote_direct()
+{
+    static const bool enabled = []() {
+        if (!krkrsdl2_glc_enabled()) return false;
+        FILE* m = fopen(KRKRNS_BASE_A "/emote-direct.txt", "rb");
+        if (!m) return false;
+        fclose(m);
+        KRKRNS_LOG("[glc] E-mote direct composition enabled (texture source, no readback)");
+        return true;
+    }();
+    return enabled;
+}
+
+void krkrsdl2_glc_bind_emote_texture(const void* layerPixels, unsigned texture,
+                                     int width, int height, int pitch)
+{
+    if (!layerPixels || !texture || width <= 0 || height <= 0 || pitch <= 0) return;
+    gEmoteBinding.base = static_cast<const unsigned char*>(layerPixels);
+    gEmoteBinding.span = static_cast<std::size_t>(pitch) * static_cast<std::size_t>(height);
+    gEmoteBinding.texture = texture;
+    gEmoteBinding.width = width;
+    gEmoteBinding.height = height;
+    gEmoteBindingValid = true;
+    KRKRNS_LOG("[glc] emote texture bound base=%p span=%zu tex=%u %dx%d",
+               (const void*)gEmoteBinding.base, gEmoteBinding.span, texture, width, height);
+}
+
+void krkrsdl2_glc_unbind_emote_texture(const void* layerPixels)
+{
+    if (!gEmoteBindingValid) return;
+    if (layerPixels && gEmoteBinding.base != layerPixels) return;
+    gEmoteBindingValid = false;
+    gEmoteBinding = EmoteTextureBinding{};
+}
+
+bool krkrsdl2_glc_prepare_shared_context()
+{
+    if (!krkrsdl2_glc_enabled()) return false;
+    return BeginContext();
+}
+
 /* Per-layer composite (v2.6). Called from BasicDrawDevice::
  * NotifyBitmapCompleted — the engine presents each finished layer through
  * this path, so the *full-screen* compose FBO is the correct target (old
@@ -1197,9 +1266,60 @@ void krkrsdl2_glc_layer(tjs_int x, tjs_int y,
         }
     }
 
+    // E-mote direct: this layer's pixels were never produced on the CPU -- its
+    // content is the E-mote render-target texture in the compose share group.
+    // Sample it directly and skip the bitmap upload entirely.
+    if (gEmoteBindingValid && krkrsdl2_glc_emote_direct() &&
+        (const unsigned char*)bits >= gEmoteBinding.base &&
+        (const unsigned char*)bits < gEmoteBinding.base + gEmoteBinding.span)
+    {
+        const bool isAlphaD = (type == 2);
+        const bool isAddD = (type == 3);
+        const bool isAddAlphaD = (type == 12);
+        const bool blendD = isAlphaD || isAddD || isAddAlphaD;
+        const float rgbMulD = (isAddD || isAddAlphaD) ? opacity / 255.0f : 1.0f;
+        gl.BindFramebuffer(GL_FRAMEBUFFER, gComposeFbo);
+        gl.Viewport(0, 0, gFboW, gFboH);
+        gl.Disable(GL_BLEND);
+        if (blendD)
+        {
+            gl.Enable(GL_BLEND);
+            gl.BlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+            if (isAlphaD)
+                gl.BlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA,
+                                     GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            else if (isAddAlphaD)
+                gl.BlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+            else
+                gl.BlendFuncSeparate(GL_ONE, GL_ONE, GL_ZERO, GL_ONE);
+        }
+        gl.ActiveTexture(GL_TEXTURE0);
+        gl.BindTexture(GL_TEXTURE_2D, gEmoteBinding.texture);
+        // The E-mote target is usually smaller than the Layer it is presented
+        // on (1280x720 target onto a 1920x1440 layer): the CPU bridge copies it
+        // 1:1 into the layer's top-left corner, so only that corner is valid
+        // and the texture's own pixel coordinates are the UVs.
+        const int texW = gEmoteBinding.width;
+        const int texH = gEmoteBinding.height;
+        const int sx0 = std::max(cliprect.left, 0);
+        const int sy0 = std::max(cliprect.top, 0);
+        const int sx1 = std::min(cliprect.left + sw, texW);
+        const int sy1 = std::min(cliprect.top + sh, texH);
+        if (sx1 > sx0 && sy1 > sy0)
+        {
+            const int dx = x + (sx0 - cliprect.left);
+            const int dy = y + (sy0 - cliprect.top);
+            DrawQuad(dx, dy, sx1 - sx0, sy1 - sy0, sx0, sy0, sx1 - sx0, sy1 - sy0,
+                     texW, texH, (float)opacity, rgbMulD, gComposeW, gVisH,
+                     true /*swapRGB*/, true /*flipV*/);
+        }
+        GLErr("glc_layer_emote");
+        gLayerMs += SDL_GetTicks() - l_t0;
+        return;
+    }
+
     // Layer rasters are addressed by their bitmap pointer; the texture is
-    // reused across frames as long as the pointer and size stay the same.
-    // Only the cliprect region is re-uploaded (the engine only reports the
+    // reused across frames as long as the pointer and size stay the same.    // Only the cliprect region is re-uploaded (the engine only reports the
     // dirty region), so a small UI layer no longer pays a full-layer
     // repack+upload every frame.
     if (gTextures.size() > 256)

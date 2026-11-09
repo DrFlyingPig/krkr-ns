@@ -55,6 +55,9 @@ struct ResidentFrameState
     std::uint64_t bytes = 0;
     bool streaming = false; // SDL_TEXTUREACCESS_STREAMING (upload destination)
     bool opaque = false;    // SDL_PIXELFORMAT_RGB888 instead of ARGB8888
+    // True when the texture holds a bottom-up copy of another context's target
+    // (E-mote direct composition) and therefore has to be drawn flipped.
+    bool directFlipped = false;
     ResidentFrameState* allPrevious = nullptr;
     ResidentFrameState* allNext = nullptr;
     ResidentFrameState* retiredNext = nullptr;
@@ -431,9 +434,99 @@ bool ClipCopy(const BitmapView& target, int x, int y, const BitmapView& source,
 }
 }
 
-struct SDLBitmapCompositor::Impl
+// Copies a texture owned by another GL context (E-mote's render target) into an
+// SDL streaming texture without a CPU round trip. Every entry point is resolved
+// through SDL so this file keeps no GL headers; any failure returns false and
+// the caller falls back to SDL_UpdateTexture, so a driver quirk can never leave
+// the canvas blank.
+struct GLTextureCopier
 {
-    struct Entry
+    typedef void (*GenFramebuffers)(int, unsigned*);
+    typedef void (*DeleteFramebuffers)(int, const unsigned*);
+    typedef void (*BindFramebuffer)(unsigned, unsigned);
+    typedef void (*FramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
+    typedef unsigned (*CheckFramebufferStatus)(unsigned);
+    typedef void (*CopyTexSubImage2D)(unsigned, int, int, int, int, int, int, int);
+    typedef void (*GetIntegerv)(unsigned, int*);
+
+    static constexpr unsigned kFramebuffer = 0x8D40;
+    static constexpr unsigned kColorAttachment0 = 0x8CE0;
+    static constexpr unsigned kTexture2D = 0x0DE1;
+    static constexpr unsigned kFramebufferComplete = 0x8CD5;
+    static constexpr unsigned kFramebufferBinding = 0x8CA6;
+    static constexpr unsigned kTextureBinding2D = 0x8069;
+
+    GenFramebuffers genFramebuffers = nullptr;
+    DeleteFramebuffers deleteFramebuffers = nullptr;
+    BindFramebuffer bindFramebuffer = nullptr;
+    FramebufferTexture2D framebufferTexture2D = nullptr;
+    CheckFramebufferStatus checkFramebufferStatus = nullptr;
+    CopyTexSubImage2D copyTexSubImage2D = nullptr;
+    GetIntegerv getIntegerv = nullptr;
+    unsigned framebuffer = 0;
+    unsigned attachedTexture = 0;
+
+    template <typename Fn>
+    static Fn Load(const char* name) { return reinterpret_cast<Fn>(SDL_GL_GetProcAddress(name)); }
+
+    bool Ready()
+    {
+        if (copyTexSubImage2D) return true;
+        genFramebuffers = Load<GenFramebuffers>("glGenFramebuffers");
+        deleteFramebuffers = Load<DeleteFramebuffers>("glDeleteFramebuffers");
+        bindFramebuffer = Load<BindFramebuffer>("glBindFramebuffer");
+        framebufferTexture2D = Load<FramebufferTexture2D>("glFramebufferTexture2D");
+        checkFramebufferStatus = Load<CheckFramebufferStatus>("glCheckFramebufferStatus");
+        copyTexSubImage2D = Load<CopyTexSubImage2D>("glCopyTexSubImage2D");
+        getIntegerv = Load<GetIntegerv>("glGetIntegerv");
+        return copyTexSubImage2D && genFramebuffers && deleteFramebuffers && bindFramebuffer &&
+            framebufferTexture2D && checkFramebufferStatus && getIntegerv;
+    }
+    void Release()
+    {
+        if (framebuffer && deleteFramebuffers) deleteFramebuffers(1, &framebuffer);
+        framebuffer = 0; attachedTexture = 0;
+    }
+    bool Copy(unsigned source, SDL_Texture* destination, int width, int height)
+    {
+        if (!source || !destination || width <= 0 || height <= 0) return false;
+        if (!Ready()) return false;
+        if (!framebuffer) genFramebuffers(1, &framebuffer);
+        if (!framebuffer) return false;
+        int previous = 0;
+        getIntegerv(kFramebufferBinding, &previous);
+        if (attachedTexture != source) {
+            bindFramebuffer(kFramebuffer, framebuffer);
+            framebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, source, 0);
+            attachedTexture = source;
+        }
+        bindFramebuffer(kFramebuffer, framebuffer);
+        const bool complete = checkFramebufferStatus(kFramebuffer) == kFramebufferComplete;
+        if (!complete) {
+            bindFramebuffer(kFramebuffer, unsigned(previous));
+            return false;
+        }
+        // SDL_GL_BindTexture also flushes the renderer, so the destination name
+        // it leaves bound is the one every pending SDL draw was queued for.
+        if (SDL_GL_BindTexture(destination, nullptr, nullptr) != 0) {
+            bindFramebuffer(kFramebuffer, unsigned(previous));
+            return false;
+        }
+        int target = 0;
+        getIntegerv(kTextureBinding2D, &target);
+        bool good = false;
+        if (target) {
+            copyTexSubImage2D(kTexture2D, 0, 0, 0, 0, 0, width, height);
+            good = true;
+        }
+        SDL_GL_UnbindTexture(destination);
+        bindFramebuffer(kFramebuffer, unsigned(previous));
+        return good;
+    }
+};
+
+struct SDLBitmapCompositor::Impl
+{    struct Entry
     {
         BitmapView view;
         bool opaqueTarget = false, targetValid = false, cpuStale = false;
@@ -679,6 +772,23 @@ struct SDLBitmapCompositor::Impl
     }
     bool Upload(const std::shared_ptr<ResidentFrameState>& resource, const BitmapView& view)
     {
+        // E-mote direct composition: the finished pixels already live in a GL
+        // texture of the E-mote context, which shares this renderer's context.
+        // Copy them on the GPU instead of round-tripping through glReadPixels.
+        if (view.gpuTexture && krkrsdl2_emote_direct())
+        {
+            static GLTextureCopier copier;
+            KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasCopy,
+                std::uint64_t(view.width) * view.height * 4);
+            if (copier.Copy(view.gpuTexture, resource->texture.load(), view.width, view.height))
+            {
+                resource->directFlipped = view.gpuTextureFlipped;
+                return true;
+            }
+            resource->directFlipped = false;
+            KRKRNS_LOG("[gpu] emote direct copy failed (texture=%u %dx%d); using CPU upload",
+                view.gpuTexture, view.width, view.height);
+        }
         KRKRNS_STAGE("gpu-upload");
         KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasUpload,
             std::uint64_t(view.width) * view.height * 4);
@@ -880,7 +990,9 @@ struct SDLBitmapCompositor::Impl
         KRKRNS_STAGE("gpu-draw");
         KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasDraw,
             std::uint64_t(to.w) * to.h * 4);
-        const bool good = SDL_RenderCopy(renderer, texture, &from, &to) == 0;
+        const bool good = source->directFlipped
+            ? SDL_RenderCopyEx(renderer, texture, &from, &to, 0.0, nullptr, SDL_FLIP_VERTICAL) == 0
+            : SDL_RenderCopy(renderer, texture, &from, &to) == 0;
         if (!good) { EndTarget(); throw SubmittedGPUFailure(); }
         EndPrimitive();
         // Once a draw was attempted, neither a driver error nor a failure to

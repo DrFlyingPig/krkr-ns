@@ -65,6 +65,8 @@ private:
 	mutable bool CPUBufferExposed = false;
 	mutable bool CPUReadBufferExposed = false;
 	mutable std::atomic<bool> GPUWriteTracked{false};
+	// Non-zero while an external GPU texture holds this bitmap's pixels.
+	mutable std::atomic<unsigned> GPUDirectTexture{0};
 	mutable krkrns::LoadedBitmapSource LoadedSource;
 	void ResetGPUStorageIdentity();
 	void SyncForCPURead() const;
@@ -113,6 +115,21 @@ public:
 #ifdef __SWITCH__
 	krkrns::BitmapView GetGPUView() const;
 	bool PromoteLoadedSource();
+	// E-mote direct composition: while a GL texture is registered here, this
+	// bitmap's pixels live on the GPU (another context) and the compositor must
+	// sample that texture instead of uploading the untouched CPU mirror.
+	void SetGPUDirectTexture(unsigned texture) const
+	{
+		GPUDirectTexture.store(texture, std::memory_order_release);
+	}
+	unsigned GetGPUDirectTexture() const
+	{
+		return GPUDirectTexture.load(std::memory_order_acquire);
+	}
+	// The registered texture is re-rendered every frame, so the generation the
+	// compositor keys its texture cache on has to advance with it even though no
+	// CPU row is ever written.
+	void BumpGPUDirectVersion() const { ++CPUVersion; }
 #endif
 
 	tjs_int GetPitch() const { return PitchStep; }

@@ -18,6 +18,18 @@
 #include <vector>
 
 extern SDL_Renderer* TVPGetPrimarySDLRenderer();
+#if defined(__SWITCH__)
+#include "GLCompositeBridge.h"
+#endif
+
+namespace
+{
+// True while this backend's context lives in the compose context's share
+// group (E-mote direct composition).  Every mesh draw then ends with a flush
+// so the compose context sees the new pixels before it samples the target
+// texture in the same frame.
+bool gEmoteDirectComposition = false;
+} // namespace
 
 namespace krkrsdl3
 {
@@ -44,6 +56,7 @@ uniform vec2 viewportSize;
 uniform float opa;
 uniform bool enableColor;
 uniform bool multiplyColor;
+uniform bool bgraSwap;
 uniform vec4 uniformColor;
 void main() {
     if (enableMask && texture2D(maskTexture, gl_FragCoord.xy / viewportSize).a < 0.5)
@@ -56,7 +69,11 @@ void main() {
     if (multiplyColor) {
         color.rgb *= color.a;
     }
-    gl_FragColor = color;
+    // Direct composition hands this texture to the SDL compositor, which reads
+    // it as BGRA (the engine's native word order). The CPU readback path does
+    // the same swap while copying into the layer bitmap.
+    if (bgraSwap) gl_FragColor = vec4(color.b, color.g, color.r, color.a);
+    else gl_FragColor = color;
 }
 )";
 
@@ -178,6 +195,21 @@ struct EmoteGLRenderBackend::Impl
     SDL_Window* savedWindow = nullptr;
     bool active = false, failed = false;
     GLuint program = 0, vbo = 0, ibo = 0;
+    // Per-draw GL state cache. Re-setting the same program/uniform/blend/texture
+    // is pure driver overhead and the model submits ~19 meshes per frame.
+    Image* drawTarget = nullptr;
+    GLuint drawProgram = 0, drawTexture = 0, drawMask = 0;
+    int drawBlend = -1, drawViewW = -1, drawViewH = -1;
+    int drawEnableMask = -1, drawColorEnabled = -1, drawMultiply = -1;
+    float drawOpacity = -1.0f;
+    bool drawAttribsReady = false;
+    void invalidateDrawState()
+    {
+        drawTarget = nullptr; drawProgram = 0; drawTexture = 0; drawMask = 0;
+        drawBlend = -1; drawViewW = -1; drawViewH = -1;
+        drawEnableMask = -1; drawColorEnabled = -1; drawMultiply = -1;
+        drawOpacity = -1.0f;
+    }
     GLint textureLoc, maskLoc, enableMaskLoc, viewportLoc, opacityLoc, colorEnabledLoc, multiplyColorLoc, colorLoc;
     Image* target = nullptr;
     Image* mask = nullptr;
@@ -246,6 +278,7 @@ struct EmoteGLRenderBackend::Impl
         // restart.  readScratch is resized on demand.
         readScratch.clear();
         active = false; failed = false; blend = 0;
+        gEmoteDirectComposition = false;
 #if defined(KRKRNS_EMOTE_RESIDENT_READBACK)
         // The old context owns these objects. As with the mesh resources,
         // resetting against an already retired SDL window issues no GL calls.
@@ -326,6 +359,19 @@ struct EmoteGLRenderBackend::Impl
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
 #endif
             SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+#if defined(__SWITCH__)
+            // Direct composition samples this backend's render targets from the
+            // SDL renderer, so the new context has to join the renderer's share
+            // group. SDL keeps its GL context current across SDL_Render* calls;
+            // when none is current the share would be meaningless, and the
+            // compositor's copy step falls back to a CPU upload on its own.
+            if (krkrsdl2_emote_direct() && SDL_GL_GetCurrentContext() != nullptr)
+            {
+                SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+                gEmoteDirectComposition = true;
+                KRKRNS_LOG("[emote] GL context joins the renderer share group (direct composition)");
+            }
+#endif
             context = SDL_GL_CreateContext(window);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, profile);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major);
@@ -371,6 +417,9 @@ struct EmoteGLRenderBackend::Impl
             colorEnabledLoc = GetUniformLocation(program, "enableColor");
             multiplyColorLoc = GetUniformLocation(program, "multiplyColor");
             colorLoc = GetUniformLocation(program, "uniformColor");
+            const GLint bgraSwapLoc = GetUniformLocation(program, "bgraSwap");
+            if (bgraSwapLoc >= 0)
+                Uniform1i(bgraSwapLoc, gEmoteDirectComposition ? 1 : 0);
             GenBuffers(1, &vbo); GenBuffers(1, &ibo);
             Disable(GL_DEPTH_TEST); Disable(GL_SCISSOR_TEST); Disable(GL_CULL_FACE);
             Enable(GL_BLEND);
@@ -399,6 +448,7 @@ struct EmoteGLRenderBackend::Impl
         require();
         BindFramebuffer(GL_FRAMEBUFFER, image->fbo);
         Viewport(0, 0, image->width, image->height);
+        invalidateDrawState();
     }
     void readPixels(Image* image, uint8_t* destination, int tileWidth,
                     bool clearBeforeRead = false)
@@ -1055,31 +1105,33 @@ struct EmoteGLRenderBackend::Impl
                         image.damagePixels.size(), std::size_t(image.damageWidth) * 4,
                         image.width, image.height, readTileWidth, plan, 256))
                         throw std::runtime_error("E-mote damage readback plan invalid");
-                    // A fragmented map can need dozens of tiny rectangles, and
-                    // each one costs a full pipeline sync (~0.37 ms regardless
-                    // of size: measured 39 KB per call). Once the sparse plan
-                    // asks for more calls than a single bounding box would, the
-                    // sparse shape is the slower choice, so collapse it.
-                    if (!plan.rects.empty() && plan.readCalls > 24)
+                    // Each glReadPixels call costs a full pipeline sync on this
+                    // driver (~0.37 ms regardless of size: measured 39 KB per
+                    // call), so call count matters far more than payload. A
+                    // two-rectangle damage map already pays two syncs; merging
+                    // its rows into one band re-reads a little clean pixels but
+                    // keeps the payload within a small multiple, which is the
+                    // cheaper trade at every call count.
+                    if (!plan.rects.empty() && plan.readCalls > 1)
                     {
-                        krkrns_emote_readback::Plan coarse;
-                        // Two clean rows between damaged ones is still one band:
-                        // the sync cost dominates, so a slightly larger box is
-                        // cheaper than another glReadPixels call.
-                        if (krkrns_emote_readback::BuildPlan(image.damagePixels.data(),
-                            image.damagePixels.size(), std::size_t(image.damageWidth) * 4,
-                            image.width, image.height, readTileWidth, coarse, 256, 2))
+                        krkrns_emote_readback::Plan best = plan;
+                        // Wider bands merge more rows per box; stop widening as
+                        // soon as the extra clean pixels stop buying calls.
+                        for (int gap : {2, 4, 8, 16, 32})
                         {
-                            // Merging rows re-reads clean tiles. Below ~24 calls
-                            // the sparse plan is already cheap, so only take the
-                            // coarse shape when it clearly wins on call count
-                            // and keeps the payload within a small multiple.
-                            if (coarse.readCalls * 4 <= plan.readCalls &&
-                                coarse.tilesRead <= plan.tilesRead * 4)
-                            {
-                                plan = std::move(coarse);
-                                ++residentStats.coarsePlans;
-                            }
+                            krkrns_emote_readback::Plan coarse;
+                            if (!krkrns_emote_readback::BuildPlan(image.damagePixels.data(),
+                                image.damagePixels.size(), std::size_t(image.damageWidth) * 4,
+                                image.width, image.height, readTileWidth, coarse, 256, gap))
+                                continue;
+                            if (coarse.rects.empty() || coarse.readCalls >= best.readCalls) continue;
+                            if (coarse.tilesRead > best.tilesRead * 8) continue;
+                            best = std::move(coarse);
+                        }
+                        if (best.readCalls < plan.readCalls)
+                        {
+                            plan = std::move(best);
+                            ++residentStats.coarsePlans;
                         }
                     }
                     if (plan.rects.empty())
@@ -1697,6 +1749,13 @@ void EmoteGLRenderBackend::CommitLayerDamage(void* handle, const EmoteLayerIdent
     if (target && target->target) target->layerDamage.Commit(layer);
 }
 void* EmoteGLRenderBackend::GetTargetTexture(void* target) { return impl->find(target); }
+unsigned EmoteGLRenderBackend::TargetTextureName(void* target) const
+{
+    if (!gEmoteDirectComposition) return 0;
+    auto* image = impl->find(target);
+    if (!image || !image->target) return 0;
+    return static_cast<unsigned>(image->texture);
+}
 void EmoteGLRenderBackend::UpdateTargetTexture(void* t, const uint8_t* p, int w, int h, int pitch) { impl->update(t, p, w, h, pitch); }
 void EmoteGLRenderBackend::UpdateTexture(void* t, const uint8_t* p, int w, int h, int pitch) { impl->update(t, p, w, h, pitch); }
 uint8_t* EmoteGLRenderBackend::LockTexture(void* texture, int& pitch)
@@ -1723,8 +1782,16 @@ void EmoteGLRenderBackend::DrawMesh(const float* vertices, int count, const uint
     if (!image || !gl.target || gl.blend == 6 || !vertices || !indices || count <= 0 || indexCount <= 0) return;
     for (int i = 0; i < indexCount; ++i)
         if (indices[i] >= count) throw std::runtime_error("E-mote mesh index out of bounds");
-    gl.bind(gl.target);
-    gl.UseProgram(gl.program);
+    if (gl.drawTarget != gl.target)
+    {
+        gl.bind(gl.target);
+        gl.drawTarget = gl.target;
+    }
+    if (gl.drawProgram != gl.program)
+    {
+        gl.UseProgram(gl.program);
+        gl.drawProgram = gl.program;
+    }
     gl.BindBuffer(GL_ARRAY_BUFFER, gl.vbo);
     gl.BufferData(GL_ARRAY_BUFFER, size_t(count) * 4 * sizeof(float), vertices, GL_STREAM_DRAW);
 #if defined(KRKRNS_EMOTE_VERBOSE_DIAGNOSTICS)
@@ -1798,19 +1865,41 @@ void EmoteGLRenderBackend::DrawMesh(const float* vertices, int count, const uint
 #endif
     gl.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, gl.ibo);
     gl.BufferData(GL_ELEMENT_ARRAY_BUFFER, size_t(indexCount) * sizeof(uint16_t), indices, GL_STREAM_DRAW);
-    gl.EnableVertexAttribArray(0); gl.EnableVertexAttribArray(1);
-    gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
-    gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
-    gl.ActiveTexture(GL_TEXTURE0); gl.BindTexture(GL_TEXTURE_2D, image->texture);
-    gl.Uniform1i(gl.textureLoc, 0);
-    gl.Uniform1i(gl.enableMaskLoc, gl.mask != nullptr);
-    gl.Uniform1i(gl.maskLoc, 1);
-    if (gl.mask) { gl.ActiveTexture(GL_TEXTURE1); gl.BindTexture(GL_TEXTURE_2D, gl.mask->texture); }
-    gl.Uniform2f(gl.viewportLoc, float(gl.target->width), float(gl.target->height));
-    gl.Uniform1f(gl.opacityLoc, opacity);
-    gl.Uniform1i(gl.colorEnabledLoc, gl.blend == 21);
-    gl.Uniform1i(gl.multiplyColorLoc, gl.blend == 19);
-    gl.Uniform4fv(gl.colorLoc, 1, gl.color);
+    if (!gl.drawAttribsReady)
+    {
+        // Attribute state references the buffer object bound right now, so it
+        // has to be configured once while our VBO is bound, not per mesh.
+        gl.EnableVertexAttribArray(0); gl.EnableVertexAttribArray(1);
+        gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+        gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), reinterpret_cast<void*>(2 * sizeof(float)));
+        gl.drawAttribsReady = true;
+    }
+    if (gl.drawTexture != image->texture)
+    {
+        gl.ActiveTexture(GL_TEXTURE0); gl.BindTexture(GL_TEXTURE_2D, image->texture);
+        gl.drawTexture = image->texture;
+    }
+    const int enableMask = gl.mask ? 1 : 0;
+    if (gl.drawEnableMask != enableMask) { gl.Uniform1i(gl.enableMaskLoc, enableMask); gl.drawEnableMask = enableMask; }
+    if (gl.mask && gl.drawMask != gl.mask->texture)
+    {
+        gl.ActiveTexture(GL_TEXTURE1); gl.BindTexture(GL_TEXTURE_2D, gl.mask->texture);
+        gl.drawMask = gl.mask->texture;
+        gl.ActiveTexture(GL_TEXTURE0);
+    }
+    if (gl.drawViewW != gl.target->width || gl.drawViewH != gl.target->height)
+    {
+        gl.Uniform2f(gl.viewportLoc, float(gl.target->width), float(gl.target->height));
+        gl.drawViewW = gl.target->width; gl.drawViewH = gl.target->height;
+    }
+    if (gl.drawOpacity != opacity) { gl.Uniform1f(gl.opacityLoc, opacity); gl.drawOpacity = opacity; }
+    const int colorEnabled = gl.blend == 21 ? 1 : 0;
+    if (gl.drawColorEnabled != colorEnabled) { gl.Uniform1i(gl.colorEnabledLoc, colorEnabled); gl.drawColorEnabled = colorEnabled; }
+    const int multiplyColor = gl.blend == 19 ? 1 : 0;
+    if (gl.drawMultiply != multiplyColor) { gl.Uniform1i(gl.multiplyColorLoc, multiplyColor); gl.drawMultiply = multiplyColor; }
+    if (colorEnabled || multiplyColor) gl.Uniform4fv(gl.colorLoc, 1, gl.color);
+    if (gl.drawBlend != gl.blend)
+    {
     switch (gl.blend)
     {
     case 19:
@@ -1830,7 +1919,12 @@ void EmoteGLRenderBackend::DrawMesh(const float* vertices, int count, const uint
         gl.BlendEquationSeparate(GL_FUNC_ADD, 0x8008 /* GL_MAX / GL_MAX_EXT */);
         break;
     }
+    gl.drawBlend = gl.blend;
+    }
     gl.DrawElements(GL_TRIANGLES, indexCount, GL_UNSIGNED_SHORT, nullptr);
+    // Cross-context visibility: the compose context may sample this target
+    // later in the same frame, so push the commands out now.
+    if (gEmoteDirectComposition) gl.Flush();
     // Track the drawn region in target pixels so LockTarget can read back only
     // what this frame actually touched (a0 clip space -> framebuffer pixels).
     {

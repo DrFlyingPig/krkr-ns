@@ -24,6 +24,12 @@ struct BitmapView
     // need CPU read synchronization; cached CPU source textures do not.
     std::atomic<bool>* gpuWriteTracked = nullptr;
     LoadedBitmapSource sourceHandle;
+    // E-mote direct composition: a GL texture (in a context sharing the
+    // renderer's) already holds these pixels, so the compositor samples it
+    // instead of uploading row0. The texture is stored bottom-up, which is why
+    // draws of such a source have to flip vertically.
+    unsigned gpuTexture = 0;
+    bool gpuTextureFlipped = false;
 };
 
 enum class BitmapBlend { Copy, Alpha, AddAlpha };

@@ -60,6 +60,24 @@ extern void krkrsdl2_glc_layer(tjs_int x, tjs_int y,
                                const tTVPRect& cliprect,
                                tjs_int type, tjs_int opacity,
                                bool bottomup);
+/* E-mote direct composition (opt-in: gpu-composite.txt + emote-direct.txt).
+ *
+ * The E-mote render target is a GL texture in the compose context's share
+ * group, so its pixels never have to travel back to the CPU: the layer's
+ * presentation quad samples the texture instead of an uploaded bitmap.
+ *
+ * The binding is keyed by the layer's CPU pixel span because that is what
+ * krkrsdl2_glc_layer() receives from NotifyBitmapCompleted (the E-mote side
+ * registers the same span in D3DAdaptor::captureCanvas). */
+extern bool krkrsdl2_glc_emote_direct();
+extern void krkrsdl2_glc_bind_emote_texture(const void* layerPixels,
+                                            unsigned texture,
+                                            int width, int height, int pitch);
+extern void krkrsdl2_glc_unbind_emote_texture(const void* layerPixels);
+/* Create (if needed) and make current the compose context, so a new GL
+ * context can be created inside its share group.  Returns false when the GPU
+ * compose path is unavailable (marker off / probe failed / no window). */
+extern bool krkrsdl2_glc_prepare_shared_context();
 #else
 static inline bool krkrsdl2_glc_enabled() { return false; }
 static inline void krkrsdl2_glc_set_compose_target(void*) {}
@@ -78,6 +96,11 @@ static inline const void* krkrsdl2_glc_get_bitmap_raster(const void*, int*, int*
 static inline void krkrsdl2_glc_layer(tjs_int, tjs_int, const void*, tjs_int,
                                       tjs_int, tjs_int, const tTVPRect&,
                                       tjs_int, tjs_int, bool) {}
+static inline bool krkrsdl2_glc_emote_direct() { return false; }
+static inline void krkrsdl2_glc_bind_emote_texture(const void*, unsigned,
+                                                   int, int, int) {}
+static inline void krkrsdl2_glc_unbind_emote_texture(const void*) {}
+static inline bool krkrsdl2_glc_prepare_shared_context() { return false; }
 #endif
 
 #endif // KRKRNS_GLCOMPOSITE_H

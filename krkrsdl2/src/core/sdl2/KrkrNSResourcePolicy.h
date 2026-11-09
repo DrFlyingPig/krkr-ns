@@ -18,6 +18,10 @@ std::uint64_t krkrsdl2_gpu_cpu_mirror_budget() noexcept;
 // KRKR-ns hybrid mode: software composition stays in charge of the final frame,
 // but the E-mote raster may use the GPU (see emote-gl.txt / renderer-gl.txt).
 bool krkrsdl2_emote_gpu_allowed() noexcept;
+// E-mote direct composition: the E-mote render target is sampled straight from
+// its GL texture by the SDL compositor instead of being read back to the CPU.
+// Requires full GPU composition plus the emote-direct.txt marker.
+bool krkrsdl2_emote_direct() noexcept;
 unsigned krkrsdl2_resource_policy_frame_rate() noexcept;
 void krkrsdl2_resource_policy_begin_session() noexcept;
 void krkrsdl2_resource_policy_end_session() noexcept;
@@ -28,6 +32,7 @@ inline void krkrsdl2_resource_policy_select_renderer(const char*) noexcept {}
 inline bool krkrsdl2_force_software_composition() noexcept { return false; }
 inline std::uint64_t krkrsdl2_gpu_cpu_mirror_budget() noexcept { return 0; }
 inline bool krkrsdl2_emote_gpu_allowed() noexcept { return false; }
+inline bool krkrsdl2_emote_direct() noexcept { return false; }
 inline unsigned krkrsdl2_resource_policy_frame_rate() noexcept { return 60; }
 inline void krkrsdl2_resource_policy_begin_session() noexcept {}
 inline void krkrsdl2_resource_policy_end_session() noexcept {}

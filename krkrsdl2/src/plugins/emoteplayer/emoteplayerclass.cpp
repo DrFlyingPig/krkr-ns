@@ -27,6 +27,10 @@
 #include "EmoteGLRenderBackend.h"
 #include "SDLBitmapCompositor.h"
 #endif
+#if defined(__SWITCH__)
+#include "KrkrNSResourcePolicy.h"
+#include "LayerBitmapImpl.h"
+#endif
 
 // Set while the engine tears a session down (SDLApplication.cpp): the window and
 // its GL context are already gone, so calling into a GPU backend there hangs.
@@ -264,6 +268,42 @@ static bool CopyRenderTargetToLayer(krkrsdl3::iTVPRenderBackend* renderer,
     auto* layerBitmap = damageBackend ? layer->GetMainImage() : nullptr;
     const auto beforeView = layerBitmap ? layerBitmap->GetBitmap()->GetGPUView()
                                         : krkrns::BitmapView{};
+#endif
+#if defined(__SWITCH__)
+    // Direct composition: the E-mote target texture lives in the renderer's
+    // share group, so the compositor samples that texture for this layer. The
+    // layer bitmap never receives a CPU readback; only its identity is tagged.
+    if (krkrsdl2_emote_direct())
+    {
+        auto* glBackend = dynamic_cast<krkrsdl3::EmoteGLRenderBackend*>(renderer);
+        const unsigned texture = glBackend ? glBackend->TargetTextureName(target) : 0u;
+        auto* directImage = layer->GetMainImage();
+        if (texture && directImage)
+        {
+            int directWidth = std::min(sourceWidth, static_cast<int>(layer->GetImageWidth()));
+            int directHeight = std::min(sourceHeight, static_cast<int>(layer->GetImageHeight()));
+            if (directWidth <= 0 || directHeight <= 0)
+            {
+                directWidth = static_cast<int>(layer->GetImageWidth());
+                directHeight = static_cast<int>(layer->GetImageHeight());
+            }
+            if (directWidth > 0 && directHeight > 0)
+            {
+                directImage->GetBitmap()->SetGPUDirectTexture(texture);
+                directImage->GetBitmap()->BumpGPUDirectVersion();
+                layer->SetImageModified(true);
+                if (dirtyRect) *dirtyRect = tTVPRect(0, 0, directWidth, directHeight);
+                static int directLogs = 0;
+                if (directLogs < 8)
+                {
+                    ++directLogs;
+                    KRKRNS_LOG("[emote] direct: layer %dx%d samples target texture %u (no readback)",
+                               directWidth, directHeight, texture);
+                }
+                return true;
+            }
+        }
+    }
 #endif
     int sourcePitch = 0;
     uint8_t* source = renderer->LockTarget(target, sourcePitch);
@@ -1588,10 +1628,184 @@ void EmotePlayer::progress(tjs_real mstime)
             _pipoVal = 0;
     }
 }
+#if defined(__SWITCH__)
+namespace
+{
+    // The guard is compared with and without inside one session, so its marker is
+    // polled (every few dozen draws) instead of being cached for the process.
+    bool EmoteRedundantDrawDisabled()
+    {
+        static tjs_int frames = 0;
+        static bool disabled = false;
+        if ((frames++ % 30) == 0)
+        {
+            FILE* marker = std::fopen("sdmc:/switch/KRKR-ns/emote-skip-off.txt", "rb");
+            disabled = marker != nullptr;
+            if (marker != nullptr)
+                std::fclose(marker);
+        }
+        return disabled;
+    }
+
+    // KRKR-ns experiment: rasterise the E-mote target every other frame.  The
+    // animation clock still advances through progress(), so motion timing is
+    // unchanged; only the raster + readback of the skipped frame is dropped and
+    // the layer keeps showing the previous frame's pixels.  Off by default: in
+    // the measured scenes the E-mote raster is already below 1 ms, so halving it
+    // bought under 2% FPS while coarsening the character's motion to ~30 Hz.
+    bool EmoteHalfRateEnabled()
+    {
+        static tjs_int frames = 0;
+        static bool enabled = false;
+        if ((frames++ % 30) == 0)
+        {
+            FILE* marker = std::fopen("sdmc:/switch/KRKR-ns/emote-halfrate.txt", "rb");
+            enabled = marker != nullptr;
+            if (marker != nullptr)
+                std::fclose(marker);
+        }
+        return enabled;
+    }
+
+    inline uint64_t EmoteHashMix(uint64_t h, uint64_t value)
+    {
+        h ^= value;
+        return h * 1099511628211ull;
+    }
+
+    inline uint64_t EmoteHashFloat(uint64_t h, float value)
+    {
+        uint32_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return EmoteHashMix(h, bits);
+    }
+
+    // Hashes exactly the values emotenoderef::draw() rasterises from, so two equal
+    // signatures mean the next draw would produce identical pixels.  Only the main
+    // motion ref is walked: the sub-motion refs are transient and re-created by
+    // progress(), and their lifetime is not stable enough to read here.
+    void EmoteHashMotionRef(const emotemotionref* ref, uint64_t& h)
+    {
+        if (ref == nullptr)
+            return;
+        const size_t count = ref->_nodeCache.size();
+        if (count == 0 || count > 4096)
+            return;
+        h = EmoteHashMix(h, count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const emotenoderef& node = ref->_nodeCache[i];
+            h = EmoteHashFloat(h, node.currTick);
+            h = EmoteHashMix(h, (uint64_t)(uint8_t)node.isNeedDraw |
+                                   ((uint64_t)(uint8_t)node.currbm << 8) |
+                                   ((uint64_t)(uint8_t)node.isNeedBp << 16));
+            h = EmoteHashFloat(h, node.currCoordx);
+            h = EmoteHashFloat(h, node.currCoordy);
+            h = EmoteHashFloat(h, node.currCoordz);
+            h = EmoteHashFloat(h, node.currOpa);
+            h = EmoteHashFloat(h, node.currAngle);
+            h = EmoteHashFloat(h, node.currSx);
+            h = EmoteHashFloat(h, node.currSy);
+            h = EmoteHashFloat(h, node.currZx);
+            h = EmoteHashFloat(h, node.currZy);
+            h = EmoteHashFloat(h, node.currOx);
+            h = EmoteHashFloat(h, node.currOy);
+            h = EmoteHashFloat(h, node.currTimeOffset);
+            h = EmoteHashMix(h, (uint64_t)(uintptr_t)node.frame);
+        }
+    }
+}
+#endif
+
+bool EmotePlayer::ShouldSkipRedundantDraw(void* target, void* maskTarget,
+                                          tjs_int width, tjs_int height)
+{
+#if defined(__SWITCH__)
+    if (EmoteRedundantDrawDisabled())
+        return false;
+    uint64_t signature = 1469598103934665603ull;
+    EmoteHashMotionRef(emtEngine._mainMotionRef, signature);
+    signature = EmoteHashFloat(signature, (float)_width);
+    signature = EmoteHashFloat(signature, (float)_height);
+    signature = EmoteHashFloat(signature, currCoordx);
+    signature = EmoteHashFloat(signature, currCoordy);
+    signature = EmoteHashFloat(signature, currAngle);
+    signature = EmoteHashFloat(signature, currZx);
+    signature = EmoteHashFloat(signature, currZy);
+    const bool same = drawSkipHasSignature && signature == drawSkipSignature &&
+                      target == drawSkipTarget && maskTarget == drawSkipMaskTarget &&
+                      width == drawSkipWidth && height == drawSkipHeight;
+    if (!same)
+    {
+        if (drawSkipStats > 0)
+        {
+            TVPConsoleLog("[emote] redundant draw skipped=%d clock=%.3f",
+                          (int)drawSkipStats, (double)clockPassed);
+            drawSkipStats = 0;
+        }
+        drawSkipSignature = signature;
+        drawSkipHasSignature = true;
+        drawSkipTarget = target;
+        drawSkipMaskTarget = maskTarget;
+        drawSkipWidth = width;
+        drawSkipHeight = height;
+        drawSkipRun = 0;
+        return false;
+    }
+    // The layer update issued by a real draw is what keeps KAG's continuous handler
+    // for this layer alive, so skipped runs stay short: one real refresh every few
+    // frames keeps the animation clock and the handler running while still removing
+    // most of the render + readback work on frames whose state cannot have changed.
+    const tjs_int refresh = 6;
+    if (++drawSkipRun >= refresh)
+    {
+        drawSkipRun = 0;
+        return false;
+    }
+    ++drawSkipStats;
+    return true;
+#else
+    (void)target;
+    (void)maskTarget;
+    (void)width;
+    (void)height;
+    return false;
+#endif
+}
+
 void EmotePlayer::draw(iTJSDispatch2* objthis)
 {
     EmoteProfTimer profTimer(krkrsdl2_prof_emote_draw);
     (void)profTimer;
+#if defined(__SWITCH__)
+    // KRKR-ns measurement switch: with this marker the whole E-mote frame
+    // (progress handled by the caller, render, readback, layer copy) is skipped
+    // so the same scene can be measured with and without the subsystem.
+    static const bool emoteFrozen = [] {
+        if (FILE* marker = std::fopen("sdmc:/switch/KRKR-ns/emote-freeze.txt", "rb"))
+        {
+            std::fclose(marker);
+            return true;
+        }
+        return false;
+    }();
+    if (emoteFrozen) return;
+    // Half-rate raster: the readback of a moving E-mote model costs 3-5 ms per
+    // frame on this device, so rasterise on alternate frames and let the layer
+    // show the previous image for one frame.  progress() runs on every frame
+    // regardless, so the animation itself is not slowed down.
+    if (EmoteHalfRateEnabled() && !EmoteRedundantDrawDisabled())
+    {
+        static unsigned halfRateFrame = 0;
+        if (((++halfRateFrame) & 1u) == 0)
+        {
+            static unsigned skipped = 0;
+            if ((++skipped % 120) == 0)
+                TVPConsoleLog("[emote] half-rate raster active (skipped=%u)", skipped);
+            return;
+        }
+    }
+#endif
     krkrsdl2_prof_emote_draw_call(); // KRKR-ns: draw call rate
     // Upstream draws unconditionally; only progress() stops advancing when
     // _isStop.  An earlier "skip drawing once stopped" guard here made a title
@@ -1652,6 +1866,8 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
             }
             if (_limitArea.zMax < 30.0f)
                 _limitArea.zMax = 30.0f;
+            if (ShouldSkipRedundantDraw(target, maskTarget, _width, _height))
+                return;
             updateTransMat();
         }
         else
@@ -1669,6 +1885,8 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
                 maskTarget = self->maskTarget;
             }
             if (!target || !maskTarget)
+                return;
+            if (ShouldSkipRedundantDraw(target, maskTarget, ths->GetWidth(), ths->GetHeight()))
                 return;
             // 启用
             renderer->SetTarget(target);
