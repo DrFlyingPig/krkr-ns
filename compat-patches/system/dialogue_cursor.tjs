@@ -1,0 +1,33 @@
+class KrkrNSDialogueCursor {
+    var window, systemHook, fromTitle;
+
+    function KrkrNSDialogueCursor(owner, hook) {
+        window = owner;
+        systemHook = hook;
+        fromTitle = systemHook.currentState === "title";
+        window.addHook("onSystemHookStateChanged", onStateChanged incontextof this);
+        window.addHook("forEachEventHook_onStableStateChanged", onStableStateChanged incontextof this);
+    }
+
+    function onStateChanged(state) {
+        if (state === "title") fromTitle = true;
+        return 0;
+    }
+
+    function onStableStateChanged() {
+        if (fromTitle && window.inStable && systemHook.currentState === "game" &&
+            window.conductor === window.mainConductor && window.clickWaiting) {
+            fromTitle = false;
+            window.__krkrnsCenterDialogueCursor();
+        }
+        return 0;
+    }
+}
+
+if (typeof(global.__krkrnsDialogueCursor) == "undefined" &&
+    typeof(global.kag) == "Object" && isvalid kag &&
+    typeof(global.SystemHook) == "Object" && isvalid SystemHook &&
+    typeof(kag.addHook) == "Object" && typeof(kag.__krkrnsCenterDialogueCursor) == "Object" &&
+    typeof(kag.inStable) != "undefined" && typeof(kag.clickWaiting) != "undefined") {
+    global.__krkrnsDialogueCursor = new KrkrNSDialogueCursor(kag, SystemHook);
+}

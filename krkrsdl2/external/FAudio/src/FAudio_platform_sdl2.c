@@ -45,6 +45,35 @@ typedef struct FAudioSwitchAudioState
 	uint32_t sampleCapacity;
 	int priorityConfigured;
 } FAudioSwitchAudioState;
+
+uint32_t FAudioSourceVoice_SetPausedEXT(FAudioSourceVoice *voice, uint8_t paused)
+{
+	FAudioSwitchAudioState *state;
+	uint32_t result;
+	if (voice == NULL || voice->type != FAUDIO_VOICE_SOURCE)
+	{
+		return FAUDIO_E_INVALID_ARG;
+	}
+	state = (FAudioSwitchAudioState*) voice->audio->platform;
+	if (state == NULL)
+	{
+		return FAUDIO_E_DEVICE_INVALIDATED;
+	}
+
+	/* SDL holds this lock across the whole mixer callback, including the
+	 * sections where FAudio temporarily releases its source list lock. */
+	SDL_LockAudioDevice(state->device);
+	if (paused)
+	{
+		result = FAudioSourceVoice_Stop(voice, 0, FAUDIO_COMMIT_NOW);
+	}
+	else
+	{
+		result = FAudioSourceVoice_Start(voice, 0, FAUDIO_COMMIT_NOW);
+	}
+	SDL_UnlockAudioDevice(state->device);
+	return result;
+}
 #endif
 
 static void FAudio_INTERNAL_MixCallback(void *userdata, Uint8 *stream, int len)

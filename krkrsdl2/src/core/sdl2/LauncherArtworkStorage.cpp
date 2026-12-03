@@ -9,6 +9,7 @@
 #include "tjsDictionary.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -34,9 +35,10 @@ namespace {
 const char *const ArtworkBase = KRKRNS_BASE_A "/launcher-artwork";
 const char *const CachePrefix = KRKRNS_BASE_A "/launcher-artwork/cache/";
 const char *const CustomPrefix = KRKRNS_BASE_A "/Artwork/";
-const size_t MaxCandidates = 512, MaxVisited = 8192, MaxArchives = 24;
+const size_t MaxDirectoryEntries = 8192, MaxArchives = 24;
 const unsigned MaxDepth = 4;
-const size_t MaxIndexBytes = 8 * 1024 * 1024, MaxPreferencesBytes = 512 * 1024;
+const size_t MaxIndexBytes = 12 * 1024 * 1024, MaxCatalogBytes = 8 * 1024 * 1024;
+const size_t MaxPreferencesBytes = 512 * 1024;
 const size_t MaxPreferences = 2048;
 
 [[noreturn]] void Fail(const char *message)
@@ -162,18 +164,25 @@ int Priority(const std::string &name)
     return 3;
 }
 
-struct Candidate { std::string name, source; };
+struct Candidate {
+    std::string name, source;
+    int priority;
+};
 struct Scan {
     std::vector<Candidate> items;
     std::vector<std::string> warnings;
-    size_t visited = 0, archives = 0;
+    size_t directoryEntries = 0, archives = 0, catalogBytes = 0;
     bool truncated = false;
     void Warn(const std::string &text) {
         if (warnings.size() < 24) warnings.push_back(text);
     }
-    void Add(const std::string &name, const std::string &source) {
-        if (items.size() < MaxCandidates) items.push_back({name, source});
-        else truncated = true;
+    void Add(std::string name, std::string source) {
+        if (source.size() > 2048) { truncated = true; return; }
+        const size_t bytes = sizeof(Candidate) + name.capacity() + source.capacity();
+        if (bytes > MaxCatalogBytes - catalogBytes) { truncated = true; return; }
+        const int priority = Priority(name);
+        catalogBytes += bytes;
+        items.push_back({std::move(name), std::move(source), priority});
     }
 };
 
@@ -211,11 +220,11 @@ bool SafeImageSegments(const unsigned char *info, const unsigned char *segments,
     return originalTotal == original;
 }
 
-// Bound index allocations before invoking the existing XP3 parser. Validate
-// its chunk lengths as well: its normal game path trusts these index fields.
+// Validate the index and collect image names without allocating game archive
+// objects for every script, voice clip and other item in the package.
 bool SafeIndexChunks(const unsigned char *data, size_t size, bool nested,
-                     size_t &entryCount, uint64_t archiveBytes,
-                     const std::string *member, bool &memberFound)
+                     uint64_t archiveBytes, const std::string *member,
+                     bool &memberFound, std::vector<std::string> *images)
 {
     size_t at = 0;
     bool info = false, segments = false, hash = false;
@@ -227,8 +236,7 @@ bool SafeIndexChunks(const unsigned char *data, size_t size, bool nested,
         if (count > size - at - 12) return false;
         const unsigned char *payload = data + at + 12;
         if (!nested && std::memcmp(data + at, "File", 4) == 0) {
-            if (++entryCount > 32768 || !SafeIndexChunks(payload, size_t(count), true, entryCount,
-                    archiveBytes, member, memberFound))
+            if (!SafeIndexChunks(payload, size_t(count), true, archiveBytes, member, memberFound, images))
                 return false;
         } else if (nested && std::memcmp(data + at, "info", 4) == 0) {
             if (count < 22) return false;
@@ -248,21 +256,38 @@ bool SafeIndexChunks(const unsigned char *data, size_t size, bool nested,
     }
     if (!nested) return true;
     if (!(info && segments && hash)) return false;
-    if (member) {
+    if (member || images) {
         const unsigned length = unsigned(firstInfo[20]) | (unsigned(firstInfo[21]) << 8);
+        if (!length || length > 1024) return true;
+        // All supported image suffixes fit in five ASCII characters. Avoid
+        // constructing and normalizing names for the many non-image members.
+        const unsigned suffixLength = std::min(length, 5u);
+        char suffix[5];
+        const auto *suffixBytes = firstInfo + 22 + (length - suffixLength) * 2;
+        for (unsigned i = 0; i < suffixLength; ++i)
+            suffix[i] = suffixBytes[i * 2 + 1] ? '?' : static_cast<char>(suffixBytes[i * 2]);
+        if (!ImageExtension(std::string(suffix, suffixLength))) return true;
         tjs_string name;
         name.reserve(length);
         for (unsigned i = 0; i < length; ++i)
             name.push_back(tjs_char(unsigned(firstInfo[22 + i * 2]) | (unsigned(firstInfo[23 + i * 2]) << 8)));
-        if (NormalizedMember(ttstr(name)) == *member) {
+        ttstr normalized(name);
+        tTVPArchive::NormalizeInArchiveStorageName(normalized);
+        std::string path;
+        if (!TVPUtf16ToUtf8(path, normalized.AsStdString()) || path.find('\0') != std::string::npos)
+            return true;
+        if (member && path == *member) {
             memberFound = true;
             if (!SafeImageSegments(firstInfo, firstSegments, firstSegmentBytes, archiveBytes)) return false;
         }
+        if (images && SafeRelative(path) && ImageExtension(path))
+            images->push_back(std::move(path));
     }
     return true;
 }
 
-bool SafeArchiveIndex(const std::string &path, const std::string *member = nullptr)
+bool SafeArchiveIndex(const std::string &path, const std::string *member = nullptr,
+                      std::vector<std::string> *images = nullptr)
 {
     std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
     if (!file) return false;
@@ -273,7 +298,7 @@ bool SafeArchiveIndex(const std::string &path, const std::string *member = nullp
     unsigned char magic[11], next[8];
     const unsigned char expected[11] = {'X','P','3',13,10,32,10,26,139,103,1};
     if (fread(magic, 1, 11, file.get()) != 11 || std::memcmp(magic, expected, 11)) return false;
-    size_t total = 0, entries = 0;
+    size_t total = 0;
     bool memberFound = false;
     std::set<uint64_t> offsets;
     for (unsigned block = 0; block < 32; ++block) {
@@ -301,7 +326,7 @@ bool SafeArchiveIndex(const std::string &path, const std::string *member = nullp
                 outputSize != original) return false;
             data = decoded.data();
         }
-        if (!SafeIndexChunks(data, size_t(original), false, entries, archiveBytes, member, memberFound)) return false;
+        if (!SafeIndexChunks(data, size_t(original), false, archiveBytes, member, memberFound, images)) return false;
         if (!(flag & 0x80)) return !member || memberFound;
     }
     return false;
@@ -309,32 +334,20 @@ bool SafeArchiveIndex(const std::string &path, const std::string *member = nullp
 
 void ScanArchive(const std::string &path, const std::string &display, Scan &scan)
 {
-    if (scan.archives++ >= MaxArchives) { scan.truncated = true; return; }
-    if (!SafeArchiveIndex(path)) {
+    if (scan.archives >= MaxArchives) { scan.truncated = true; return; }
+    ++scan.archives;
+    std::vector<std::string> names;
+    if (!SafeArchiveIndex(path, nullptr, &names)) {
         scan.Warn(display + ": unsupported, damaged, or excessive XP3 index");
         return;
     }
-    try {
-        std::unique_ptr<tTVPXP3Archive> archive(new tTVPXP3Archive(Wide(path)));
-        std::vector<std::string> names;
-        for (tjs_uint i = 0; i < archive->GetCount(); ++i) {
-            if (++scan.visited > MaxVisited) { scan.truncated = true; break; }
-            const std::string name = Utf8(archive->GetName(i));
-            if (SafeRelative(name) && ImageExtension(name)) names.push_back(name);
-        }
-        std::stable_sort(names.begin(), names.end(), [](const auto &a, const auto &b) {
-            return Priority(a) != Priority(b) ? Priority(a) < Priority(b) : Lower(a) < Lower(b);
-        });
-        for (const auto &name : names) scan.Add(display + " > " + name, path + ">" + name);
-    } catch (...) {
-        scan.Warn(display + ": XP3 artwork index could not be read");
-    }
+    for (const auto &name : names) scan.Add(display + " > " + name, path + ">" + name);
 }
 
 void ScanDirectory(const std::string &root, const std::string &relative,
                    unsigned depth, bool archivesAllowed, Scan &scan)
 {
-    if (scan.visited >= MaxVisited) { scan.truncated = true; return; }
+    if (scan.directoryEntries >= MaxDirectoryEntries) { scan.truncated = true; return; }
     const std::string directory = root + relative;
     DIR *dir = opendir(directory.c_str());
     if (!dir) { scan.Warn(relative.empty() ? "Artwork folder is unavailable" : relative + ": cannot read directory"); return; }
@@ -345,7 +358,8 @@ void ScanDirectory(const std::string &root, const std::string &relative,
 #ifdef DT_LNK
         if (entry->d_type == DT_LNK) continue;
 #endif
-        if (++scan.visited > MaxVisited) { scan.truncated = true; break; }
+        if (scan.directoryEntries >= MaxDirectoryEntries) { scan.truncated = true; break; }
+        ++scan.directoryEntries;
         tjs_string check;
         if (TVPUtf8ToUtf16(check, std::string(entry->d_name))) names.emplace_back(entry->d_name);
     }
@@ -354,7 +368,6 @@ void ScanDirectory(const std::string &root, const std::string &relative,
         return Priority(a) != Priority(b) ? Priority(a) < Priority(b) : Lower(a) < Lower(b);
     });
     for (const auto &name : names) {
-        if (scan.items.size() >= MaxCandidates || scan.visited >= MaxVisited) { scan.truncated = true; break; }
         const std::string part = relative + name, path = root + part;
         DIR *subdir = opendir(path.c_str());
         if (subdir) {
@@ -537,6 +550,55 @@ void SetValue(iTJSDispatch2 *object, const tjs_char *name, const tTJSVariant &va
 {
     object->PropSet(TJS_MEMBERENSURE, name, nullptr, &value, object);
 }
+
+class ArtworkItems final : public tTJSDispatch {
+    struct CachedItem {
+        tjs_int index = -1;
+        tTJSVariant value;
+    };
+    const std::vector<Candidate> candidates;
+    // Retain recent thumbnail paths and failures. The complete index uses
+    // native strings, and only accessed entries allocate TJS dictionaries.
+    std::array<CachedItem, 512> recent;
+
+public:
+    explicit ArtworkItems(std::vector<Candidate> items) : candidates(std::move(items)) {}
+
+    tjs_error TJS_INTF_METHOD PropGet(tjs_uint32 flag, const tjs_char *membername, tjs_uint32 *hint,
+                                    tTJSVariant *result, iTJSDispatch2 *objthis) override
+    {
+        if (membername && TJS_strcmp(membername, TJS_W("count")) == 0) {
+            if (result) *result = static_cast<tjs_int>(candidates.size());
+            return TJS_S_OK;
+        }
+        return tTJSDispatch::PropGet(flag, membername, hint, result, objthis);
+    }
+
+    tjs_error TJS_INTF_METHOD PropGetByNum(tjs_uint32, tjs_int index, tTJSVariant *result,
+                                         iTJSDispatch2 *) override
+    {
+        if (index < 0 || static_cast<size_t>(index) >= candidates.size()) return TJS_E_MEMBERNOTFOUND;
+        if (!result) return TJS_S_OK;
+        auto &entry = recent[static_cast<size_t>(index) % recent.size()];
+        if (entry.index != index) {
+            const auto &candidate = candidates[index];
+            iTJSDispatch2 *item = TJSCreateDictionaryObject();
+            try {
+                SetValue(item, TJS_W("name"), tTJSVariant(Wide(candidate.name)));
+                SetValue(item, TJS_W("source"), tTJSVariant(Wide(candidate.source)));
+                SetValue(item, TJS_W("gridPath"), tTJSVariant(TJS_W("")));
+                SetValue(item, TJS_W("gridAttempted"), tTJSVariant(tjs_int(0)));
+                SetValue(item, TJS_W("gridFailed"), tTJSVariant(tjs_int(0)));
+                SetValue(item, TJS_W("gridError"), tTJSVariant(TJS_W("")));
+                entry.value = tTJSVariant(item, item);
+                entry.index = index;
+            } catch (...) { item->Release(); throw; }
+            item->Release();
+        }
+        *result = entry.value;
+        return TJS_S_OK;
+    }
+};
 } // namespace
 
 bool IsLauncherArtworkMode()
@@ -600,31 +662,29 @@ iTJSDispatch2 *ScanGameArtwork(const ttstr &folderValue, const ttstr &modeValue)
     ScanDirectory(mode == "custom" ? CustomPrefix : std::string(KRKRNS_BASE_A) + "/Game/" + folder + "/",
         "", 0, mode == "game", scan);
     std::stable_sort(scan.items.begin(), scan.items.end(), [](const Candidate &a, const Candidate &b) {
-        return Priority(a.name) != Priority(b.name) ? Priority(a.name) < Priority(b.name) : Lower(a.name) < Lower(b.name);
+        if (a.priority != b.priority) return a.priority < b.priority;
+        return std::lexicographical_compare(a.name.begin(), a.name.end(), b.name.begin(), b.name.end(),
+            [](unsigned char left, unsigned char right) {
+                const auto fold = [](unsigned char ch) { return ch >= 'A' && ch <= 'Z' ? ch + ('a' - 'A') : ch; };
+                return fold(left) < fold(right);
+            });
     });
-    iTJSDispatch2 *result = TJSCreateDictionaryObject(), *items = TJSCreateArrayObject(), *warnings = TJSCreateArrayObject();
+    KRKRNS_LOG("[artwork] explicit scan mode=%s candidates=%zu archives=%zu truncated=%d",
+        mode.c_str(), scan.items.size(), scan.archives, scan.truncated);
+    iTJSDispatch2 *result = TJSCreateDictionaryObject(), *warnings = TJSCreateArrayObject();
     try {
-        for (size_t i = 0; i < scan.items.size(); ++i) {
-            iTJSDispatch2 *item = TJSCreateDictionaryObject();
-            try {
-                SetValue(item, TJS_W("name"), tTJSVariant(Wide(scan.items[i].name)));
-                SetValue(item, TJS_W("source"), tTJSVariant(Wide(scan.items[i].source)));
-                tTJSVariant value(item, item);
-                items->PropSetByNum(TJS_MEMBERENSURE, tjs_int(i), &value, items);
-            } catch (...) { item->Release(); throw; }
-            item->Release();
-        }
+        auto *items = new ArtworkItems(std::move(scan.items));
+        try { SetValue(result, TJS_W("items"), tTJSVariant(items, items)); }
+        catch (...) { items->Release(); throw; }
+        items->Release();
         for (size_t i = 0; i < scan.warnings.size(); ++i) {
             tTJSVariant value(Wide(scan.warnings[i]));
             warnings->PropSetByNum(TJS_MEMBERENSURE, tjs_int(i), &value, warnings);
         }
-        SetValue(result, TJS_W("items"), tTJSVariant(items, items));
         SetValue(result, TJS_W("warnings"), tTJSVariant(warnings, warnings));
         SetValue(result, TJS_W("truncated"), tTJSVariant(tjs_int(scan.truncated)));
-    } catch (...) { result->Release(); items->Release(); warnings->Release(); throw; }
-    items->Release(); warnings->Release();
-    KRKRNS_LOG("[artwork] explicit scan mode=%s candidates=%zu archives=%zu truncated=%d",
-        mode.c_str(), scan.items.size(), scan.archives, scan.truncated);
+    } catch (...) { result->Release(); warnings->Release(); throw; }
+    warnings->Release();
     return result;
 }
 

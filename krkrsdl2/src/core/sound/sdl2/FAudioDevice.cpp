@@ -352,6 +352,12 @@ public:
 		}
 		FAudioSourceVoice_Stop(SourceVoiceObj, 0, FAUDIO_COMMIT_NOW);
 	}
+#ifdef __SWITCH__
+	virtual bool SetStreamPaused(bool paused) override
+	{
+		return SourceVoiceObj && FAudioSourceVoice_SetPausedEXT(SourceVoiceObj, paused) == 0;
+	}
+#endif
 
 	virtual void SetVolume(tjs_int vol) override
 	{

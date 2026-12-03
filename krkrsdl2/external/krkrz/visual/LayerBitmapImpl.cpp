@@ -464,6 +464,8 @@ tTVPBitmap::tTVPBitmap(tjs_uint width, tjs_uint height, tjs_uint bpp, void* bits
 tTVPBitmap::~tTVPBitmap()
 {
 #ifdef __SWITCH__
+	if (ExternalViewRevision) ExternalViewRevision->alive.store(false, std::memory_order_release);
+	ExternalAuthority.Discard(); // this storage is being destroyed, not reused
 	// CPU-only lifetimes need not have constructed the compositor yet.
 	// Forget itself is noexcept once the process-lifetime instance exists.
 	try { krkrns::GetBitmapCompositor().Forget(this, GPUStorageSerial); }
@@ -555,6 +557,10 @@ void tTVPBitmap::Allocate(tjs_uint width, tjs_uint height, tjs_uint bpp, bool un
 #ifdef __SWITCH__
 void tTVPBitmap::ResetGPUStorageIdentity()
 {
+	if (ExternalViewRevision) ExternalViewRevision->alive.store(false, std::memory_order_release);
+	ExternalViewRevision.reset();
+	ExternalViewCache.reset();
+	ExternalAuthority.Discard(); // old storage is explicitly replaced
 	if (GPUStorageSerial)
 		krkrns::GetBitmapCompositor().Forget(this, GPUStorageSerial);
 	static std::atomic<std::uint64_t> nextSerial{1};
@@ -564,12 +570,44 @@ void tTVPBitmap::ResetGPUStorageIdentity()
 	CPUVersion = 1;
 	CPUBufferExposed = false;
 	CPUReadBufferExposed = false;
+	GPUViewExposed.store(false, std::memory_order_relaxed);
 	LoadedSource = {};
 	GPUWriteTracked.store(false, std::memory_order_relaxed);
 }
 
 krkrns::BitmapView tTVPBitmap::GetGPUView() const
 {
+	if (ExternalViewRevision)
+	{
+		// The snapshot owns its pixels or GPU frame independently of this
+		// bitmap. A renderer validates the revision while holding this gate.
+		krkrns::ExternalBitmapExclusive lock(ExternalViewRevision);
+		if (!lock || !ExternalViewRevision->alive.load(std::memory_order_acquire) || CPUBufferExposed)
+			return {};
+		if (!ExternalViewCache)
+		{
+			auto view = std::make_shared<krkrns::ExternalBitmapView>();
+			view->revision = ExternalViewRevision;
+			view->frame = ExternalAuthority.Acquire().frame;
+			if (!view->frame)
+			{
+				if (!Bits || !BitmapInfo) return {};
+				auto pixels = std::make_shared<std::vector<std::uint8_t>>(BitmapInfo->GetImageSize());
+				memcpy(pixels->data(), Bits, pixels->size());
+				view->cpuPixels = std::move(pixels);
+			}
+			ExternalViewCache = std::move(view);
+		}
+		krkrns::BitmapView result{this, GPUStorageSerial, CPUVersion, nullptr,
+			Width, Height, PitchStep, static_cast<int>(GetBPP()), false,
+			nullptr, {}, 0, false};
+		result.externalView = ExternalViewCache;
+		return result;
+	}
+	// Until the compositor supports external authority, its row0 is a CPU
+	// source. Never expose an unsynchronized mirror to its upload/fallback.
+	if (ExternalAuthority.CPUStale()) SyncForCPURead();
+	GPUViewExposed.store(true, std::memory_order_relaxed);
 	auto* row0 = static_cast<std::uint8_t*>(Bits ? Bits : const_cast<void*>(LoadedSource.PeekCPUBuffer()));
 	if (row0 && Height > 0)
 		row0 += static_cast<std::size_t>(Height - 1) * PitchBytes;
@@ -579,9 +617,80 @@ krkrns::BitmapView tTVPBitmap::GetGPUView() const
 		&GPUWriteTracked, LoadedSource, directTexture, directTexture != 0};
 }
 
+tTVPBitmap::ExternalSnapshotResult tTVPBitmap::TryEnableExternalSnapshotViews() noexcept
+{
+	// This one-time transition is allowed only before sharing the bitmap with
+	// other threads. Previous raw pointers cannot be retroactively protected.
+	using Result = ExternalSnapshotResult;
+	if (ExternalViewRevision) return Result::AlreadyEnabled;
+	if (!Bits || !BitmapInfo) return Result::MissingStorage;
+	if (!Is32bit()) return Result::UnsupportedFormat;
+	if (!IsIndependent()) return Result::SharedStorage;
+	if (LoadedSource) return Result::LoadedSource;
+	if (CPUBufferExposed) return Result::CPUWritePointer;
+	if (CPUReadBufferExposed) return Result::CPUReadPointer;
+	if (GPUViewExposed.load(std::memory_order_acquire)) return Result::GPUView;
+	if (GPUWriteTracked.load(std::memory_order_acquire)) return Result::GPUWrite;
+	if (GetGPUDirectTexture()) return Result::LegacyDirect;
+	try {
+		auto revision = std::make_shared<krkrns::ExternalBitmapRevision>();
+		revision->version.store(CPUVersion, std::memory_order_relaxed);
+		ExternalViewRevision = std::move(revision);
+		return Result::Enabled;
+	} catch (...) { return Result::AllocationFailed; }
+}
+
+bool tTVPBitmap::EnableExternalSnapshotViews() noexcept
+{
+	const auto result = TryEnableExternalSnapshotViews();
+	return result == ExternalSnapshotResult::Enabled ||
+		result == ExternalSnapshotResult::AlreadyEnabled;
+}
+
+tTVPBitmap::ExternalSnapshotResult tTVPBitmap::ProbeExternalSnapshotViews() noexcept
+{
+	const auto result = TryEnableExternalSnapshotViews();
+	if (result == ExternalSnapshotResult::Enabled) ExternalViewRevision.reset();
+	return result;
+}
+
+krkrns::ExternalBitmapAuthority::Destination tTVPBitmap::ExternalDestination() const
+{
+	auto* row0 = static_cast<std::uint8_t*>(Bits);
+	if (row0 && Height > 0) row0 += static_cast<std::size_t>(Height - 1) * PitchBytes;
+	return {row0, PitchStep, Width, Height, static_cast<int>(GetBPP()), IsIndependent(),
+		CPUReadBufferExposed || (!ExternalViewRevision && GPUViewExposed.load(std::memory_order_relaxed)), CPUBufferExposed};
+}
+
+bool tTVPBitmap::PublishExternalFrame(std::shared_ptr<krkrns::ExternalBitmapFrame> frame,
+	std::uint64_t generation) const noexcept
+{
+	krkrns::ExternalBitmapExclusive lock(ExternalViewRevision);
+	if (ExternalViewRevision) {
+		if (!lock || !ExternalViewRevision->alive.load(std::memory_order_acquire)) return false;
+	}
+	// Existing compositor GPU writes and the legacy experimental GL-name seam
+	// have separate ownership protocols. Do not mix them with this one.
+	if (LoadedSource || GPUWriteTracked.load(std::memory_order_acquire) || GetGPUDirectTexture())
+		return false;
+	// Pin the old frame until after the lock is released; provider destructors
+	// may release GPU resources and must not run while holding the revision gate.
+	auto previous = ExternalAuthority.Acquire();
+	if (!ExternalAuthority.Publish(std::move(frame), generation, ExternalDestination()))
+		return false;
+	++CPUVersion;
+	if (ExternalViewRevision) {
+		ExternalViewRevision->version.store(CPUVersion, std::memory_order_release);
+		ExternalViewCache.reset();
+		lock.Unlock();
+	}
+	return true;
+}
+
 bool tTVPBitmap::PromoteLoadedSource()
 {
 	if (LoadedSource) return true;
+	if (ExternalViewRevision) return false;
 	if (!Bits || !Is32bit() || CPUBufferExposed || GPUWriteTracked.load(std::memory_order_acquire)) return false;
 	auto source = krkrns::GetBitmapCompositor().CreateLoadedSource(GetGPUView(), Bits,
 		[](std::uint32_t bytes, std::uint32_t width, std::uint32_t height) -> void* {
@@ -599,6 +708,16 @@ bool tTVPBitmap::PromoteLoadedSource()
 //---------------------------------------------------------------------------
 void tTVPBitmap::SyncForCPURead() const
 {
+	if (ExternalViewRevision)
+	{
+		krkrns::ExternalBitmapExclusive lock(ExternalViewRevision);
+		if (!lock || !ExternalViewRevision->alive.load(std::memory_order_acquire) ||
+			!ExternalAuthority.SyncCPU(ExternalDestination()))
+			TVPThrowExceptionMessage(TJS_W("Cannot synchronize external GPU bitmap pixels for CPU access"));
+		return;
+	}
+	if (ExternalAuthority.CPUStale() && !ExternalAuthority.SyncCPU(ExternalDestination()))
+		TVPThrowExceptionMessage(TJS_W("Cannot synchronize external GPU bitmap pixels for CPU access"));
 	if (LoadedSource && !LoadedSource.CPUBuffer())
 		TVPThrowExceptionMessage(TJS_W("Cannot restore immutable loaded bitmap pixels"));
 	// Most bitmaps remain CPU-owned sources for the renderer. Their reads
@@ -606,6 +725,22 @@ void tTVPBitmap::SyncForCPURead() const
 	if (!GPUWriteTracked.load(std::memory_order_acquire)) return;
 	if (!krkrns::GetBitmapCompositor().SyncCPU(GetGPUView()))
 		TVPThrowExceptionMessage(TJS_W("Cannot synchronize GPU bitmap pixels for CPU access"));
+}
+
+void tTVPBitmap::SyncForCPUReadAndExpose() const
+{
+	if (!ExternalViewRevision) {
+		SyncForCPURead();
+		CPUReadBufferExposed = true;
+		return;
+	}
+	krkrns::ExternalBitmapExclusive lock(ExternalViewRevision);
+	if (!lock || !ExternalViewRevision->alive.load(std::memory_order_acquire) ||
+		!ExternalAuthority.SyncCPU(ExternalDestination()))
+		TVPThrowExceptionMessage(TJS_W("Cannot synchronize external GPU bitmap pixels for CPU access"));
+	// Publication is thereafter refused because this pointer has no bounded
+	// lifetime; setting the flag while holding the gate closes the race.
+	CPUReadBufferExposed = true;
 }
 
 void tTVPBitmap::BeforeCPUWrite(bool exposeBuffer) const
@@ -620,7 +755,27 @@ void tTVPBitmap::BeforeCPUWrite(bool exposeBuffer) const
 	} probeScope{probeStart};
 	krkrns::AddBitmapProbeScanline();
 #endif
+	if (ExternalViewRevision)
+	{
+		// Internal scanline writers also return an unbounded raw pointer. Treat
+		// it as escaped for opt-in sources, and never publish a later GPU frame.
+		krkrns::ExternalBitmapAuthority::Snapshot previous;
+		krkrns::ExternalBitmapExclusive lock(ExternalViewRevision);
+		if (!lock || !ExternalViewRevision->alive.load(std::memory_order_acquire))
+			TVPThrowExceptionMessage(TJS_W("Cannot detach external GPU bitmap pixels for CPU write"));
+		previous = ExternalAuthority.Acquire();
+		if (!ExternalAuthority.MaterializeAndDetach(ExternalDestination()))
+			TVPThrowExceptionMessage(TJS_W("Cannot detach external GPU bitmap pixels for CPU write"));
+		CPUBufferExposed = true;
+		++CPUVersion;
+		ExternalViewRevision->version.store(CPUVersion, std::memory_order_release);
+		ExternalViewCache.reset();
+		lock.Unlock();
+		return;
+	}
 	SyncForCPURead();
+	if (ExternalAuthority.HasFrame() && !ExternalAuthority.MaterializeAndDetach(ExternalDestination()))
+		TVPThrowExceptionMessage(TJS_W("Cannot detach external GPU bitmap pixels for CPU write"));
 	if (LoadedSource)
 	{
 		// Even a single bitmap can have external scene/source handles. Copy the
@@ -669,8 +824,7 @@ void * tTVPBitmap::ScanLinePointer(tjs_uint l) const
 const void * tTVPBitmap::GetBits() const
 {
 #ifdef __SWITCH__
-	SyncForCPURead();
-	CPUReadBufferExposed = true;
+	SyncForCPUReadAndExpose();
 	return Bits ? Bits : LoadedSource.PeekCPUBuffer();
 #else
 	return Bits;
@@ -681,8 +835,7 @@ const void * tTVPBitmap::GetScanLineForRead(tjs_uint l) const
 {
 	CheckScanLine(l);
 #ifdef __SWITCH__
-	SyncForCPURead();
-	CPUReadBufferExposed = true;
+	SyncForCPUReadAndExpose();
 #endif
 	return ScanLinePointer(l);
 }

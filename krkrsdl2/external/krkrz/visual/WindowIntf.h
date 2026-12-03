@@ -152,6 +152,9 @@ private:
 	std::vector<tTJSVariantClosure> ObjectVector;
 	bool ObjectVectorLocked;
 	tjs_int Cursor = 0; // mouse cursor
+#ifdef __SWITCH__
+	tjs_uint64 InputSerial = 0;
+#endif
 
 protected:
 	iTJSDispatch2 *Owner;
@@ -200,6 +203,10 @@ public:
 	//----- event dispatching
 public:
 	virtual bool CanDeliverEvents() const = 0; // implement this in each platform
+#ifdef __SWITCH__
+	tjs_uint64 GetInputSerial() const { return InputSerial; }
+	void NotePointerInput() { ++InputSerial; }
+#endif
 
 
 public:

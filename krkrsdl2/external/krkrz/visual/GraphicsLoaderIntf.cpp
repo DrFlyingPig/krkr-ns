@@ -844,7 +844,7 @@ void TVPLoadBMP(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback si
 #ifdef __SWITCH__
 // Defined with the graphic cache below; saving a bitmap must not drop every
 // decoded image (see TVPSaveAsBMP).
-static void TVPTrimGraphicCache();
+static void TVPTrimGraphicCache(bool scriptCompact = false);
 #endif
 static void TVPWriteLE16(tTJSBinaryStream * stream, tjs_uint16 number)
 {
@@ -1226,6 +1226,28 @@ static void * TVPLoadGraphic_ScanLineCallback(void *callbackdata, tjs_int y)
 	return NULL;
 }
 //---------------------------------------------------------------------------
+#if defined(__SWITCH__) && defined(TVP_IMAGE_ENABLE_WEBP)
+bool TVPCanDecodeWebPToBitmap(void *callbackdata, tTVPGraphicSizeCallback sizecallback,
+	tTVPGraphicScanLineCallback scanlinecallback, tjs_uint width, tjs_uint height, bool &unpadding)
+{
+	if (sizecallback != TVPLoadGraphic_SizeCallback || scanlinecallback != TVPLoadGraphic_ScanLineCallback)
+		return false;
+	auto *data = static_cast<tTVPLoadGraphicData *>(callbackdata);
+	if (data->Type != lgtFullColor || data->DesW > width || data->DesH > height ||
+		(data->ColorKey & 0xff000000) == 0) return false;
+	unpadding = data->Unpadding;
+	return true;
+}
+
+void TVPCommitDecodedWebP(void *callbackdata, const tTVPBaseBitmap &bitmap)
+{
+	auto *data = static_cast<tTVPLoadGraphicData *>(callbackdata);
+	data->Dest->AssignBitmap(bitmap);
+	data->OrgW = data->BufW = bitmap.GetWidth();
+	data->OrgH = data->BufH = bitmap.GetHeight();
+}
+#endif
+//---------------------------------------------------------------------------
 static void TVPLoadGraphic_MetaInfoPushCallback(void *callbackdata,
 	const ttstr & name, const ttstr & value)
 {
@@ -1489,6 +1511,11 @@ public:
 	}
 
 	tjs_uint GetSize() const { return Size; }
+	bool HasMinimumDimensions(tjs_uint width, tjs_uint height) const
+	{
+		return static_cast<tjs_uint>(Image.Width) >= width &&
+			static_cast<tjs_uint>(Image.Height) >= height;
+	}
 	void AddRef() { RefCount++; }
 	void Release() { if (RefCount == 1) delete this; else RefCount--; }
 };
@@ -1583,6 +1610,18 @@ static void TVPCheckGraphicCacheLimit()
 	}
 }
 //---------------------------------------------------------------------------
+static std::vector<ttstr> TVPCompactPrefetchNames;
+static tjs_uint64 TVPCompactPrefetchDeadline = 0;
+
+void TVPPrioritizeGraphicPrefetchOnCompact(std::vector<ttstr> names)
+{
+	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+	TVPCompactPrefetchNames = std::move(names);
+	// The game can compact several times during a handoff. Promote only
+	// during that short window and trim to the usual byte budget.
+	TVPCompactPrefetchDeadline = TVPGetTickCount() + 10000;
+}
+
 void TVPClearGraphicCache()
 {
 	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
@@ -1595,6 +1634,7 @@ void TVPClearGraphicCache()
 	++TVPGraphicCacheEpoch;
 	TVPGraphicCache.Clear();
 	TVPGraphicCacheTotalBytes = 0;
+	TVPCompactPrefetchNames.clear();
 }
 
 //---------------------------------------------------------------------------
@@ -1603,9 +1643,20 @@ void TVPClearGraphicCache()
 // retention bound, without bumping the cache epoch: entries below the bound
 // stay valid, so an in-flight async decode for one of them can still attach.
 static const tjs_uint64 TVPGraphicCacheCompactRetention = 64ull * 1024 * 1024;
-static void TVPTrimGraphicCache()
+static void TVPTrimGraphicCache(bool scriptCompact)
 {
 	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+	if (scriptCompact && !TVPCompactPrefetchNames.empty())
+	{
+		if (TVPGetTickCount() < TVPCompactPrefetchDeadline)
+		{
+			for (const auto &name : TVPCompactPrefetchNames)
+				if (!TVPHasImageCache(name, glmNormal, 0, 0, TVP_clNone))
+					TVPHasImageCache(name, glmGrayscale, 0, 0, TVPTransitionRuleColorKey);
+		}
+		else
+			TVPCompactPrefetchNames.clear();
+	}
 	tjs_uint64 keep = TVPGraphicCacheCompactRetention;
 	if (TVPGraphicCacheLimit && TVPGraphicCacheLimit < keep) keep = TVPGraphicCacheLimit / 2;
 	if (TVPGraphicCacheTotalBytes <= keep) return;
@@ -1661,7 +1712,7 @@ struct tTVPClearGraphicCacheCallback : public tTVPCompactEventCallbackIntf
 			// limit, and minimize/critical keep releasing everything.
 			if(level == TVP_COMPACT_LEVEL_MAX)
 			{
-				TVPTrimGraphicCache();
+				TVPTrimGraphicCache(true);
 				return;
 			}
 			// clear the font cache on application minimize
@@ -1671,12 +1722,13 @@ struct tTVPClearGraphicCacheCallback : public tTVPCompactEventCallbackIntf
 } static TVPClearGraphicCacheCallback;
 static bool TVPClearGraphicCacheCallbackInit = false;
 //---------------------------------------------------------------------------
-void TVPPushGraphicCache( const ttstr& nname, tTVPBaseBitmap* bmp, std::vector<tTVPGraphicMetaInfoPair>* meta )
+void TVPPushGraphicCache(const ttstr &nname, tTVPBaseBitmap *bmp,
+	std::vector<tTVPGraphicMetaInfoPair> *meta, tTVPGraphicLoadMode mode)
 {
 	tTVPGraphicsSearchData searchdata;
 	searchdata.Name = nname;
-	searchdata.KeyIdx = TVP_clNone;
-	searchdata.Mode = glmNormal;
+	searchdata.KeyIdx = mode == glmGrayscale ? TVPTransitionRuleColorKey : TVP_clNone;
+	searchdata.Mode = mode;
 	searchdata.DesW = searchdata.DesH = 0;
 	const tjs_uint32 hash = tTVPGraphicCache::MakeHash(searchdata);
 	tjs_uint64 epoch = 0;
@@ -2103,6 +2155,7 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 	tTVPGraphicCachePin cached;
 	tjs_uint64 cacheEpoch = 0;
 	bool cacheInitiallyEnabled = false, cacheHeap = false;
+	bool tileCachedRule = false;
 	{
 		std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
 		cacheInitiallyEnabled = TVPGraphicCacheEnabled;
@@ -2110,6 +2163,19 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 		cacheHeap = TVPAllocGraphicCacheOnHeap;
 		if (cacheInitiallyEnabled) {
 			if (auto* ptr = TVPGraphicCache.FindAndTouchWithHash(searchdata, hash)) cached.Capture(ptr->GetObjectNoAddRef());
+			else if (mode == glmGrayscale && keyidx == TVPTransitionRuleColorKey &&
+				!unpadding && (desw || desh)) {
+				// The decoder supplies the original rule. The normal graphic
+				// callbacks tile its pixels to the requested minimum size.
+				auto original = searchdata;
+				original.DesW = original.DesH = 0;
+				const auto originalHash = tTVPGraphicCache::MakeHash(original);
+				if (auto *rule = TVPGraphicCache.FindAndTouchWithHash(original, originalHash)) {
+					auto *value = rule->GetObjectNoAddRef();
+					cached.Capture(value);
+					tileCachedRule = !value->HasMinimumDimensions(desw, desh);
+				}
+			}
 		}
 	}
 	if (auto* data = cached.Get()) {
@@ -2119,7 +2185,23 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 			// caller's bitmap, and that copy is the whole reason a hit is not
 			// free.
 			KrkrNSPerfScope perfHit(KrkrNSPerfOp::GraphicCacheHit);
-			cached.AssignToBitmap(dest);
+			if (tileCachedRule) {
+				tTVPBaseBitmap rule(TVPGetInitialBitmap());
+				cached.AssignToBitmap(&rule);
+				tTVPLoadGraphicData dimensions{};
+				dimensions.Dest = dest;
+				dimensions.Type = lgtPalGray;
+				dimensions.DesW = desw;
+				dimensions.DesH = desh;
+				const auto width = rule.GetWidth(), height = rule.GetHeight();
+				TVPLoadGraphic_SizeCallback(&dimensions, width, height);
+				for (tjs_uint y = 0; y < height; ++y) {
+					auto *row = TVPLoadGraphic_ScanLineCallback(&dimensions, y);
+					std::memcpy(row, rule.GetScanLine(y), width);
+					TVPLoadGraphic_ScanLineCallback(&dimensions, -1);
+				}
+			}
+			else cached.AssignToBitmap(dest);
 		}
 		iTJSDispatch2* metadata = nullptr;
 		try {
@@ -2241,13 +2323,15 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 // TVPTouchImages
 //---------------------------------------------------------------------------
 void TVPTouchImages(const std::vector<ttstr> & storages, tjs_int64 limit,
-	tjs_uint64 timeout)
+	tjs_uint64 timeout, tTVPGraphicLoadMode mode)
 {
 	// preload graphic files into the cache.
 	// "limit" is a limit memory for preload, in bytes.
 	// this function gives up when "timeout" (in ms) expired.
-	// currently this function only loads normal graphics.
-	// (univ.trans rule graphics nor province image may not work properly)
+	// The script API uses normal graphics. Internal callers can warm an 8-bit
+	// transition rule in its original dimensions.
+	if (mode != glmNormal && mode != glmGrayscale) return;
+	const tjs_uint32 keyidx = mode == glmGrayscale ? TVPTransitionRuleColorKey : TVP_clNone;
 
 	tjs_uint64 cachelimit;
 	{
@@ -2281,7 +2365,7 @@ void TVPTouchImages(const std::vector<ttstr> & storages, tjs_int64 limit,
 				TVPClearGraphicCacheCallbackInit = true;
 			}
 		}
-		Application->GetAsyncImageLoader()->TouchImages(storages, limitbytes, timeout);
+		Application->GetAsyncImageLoader()->TouchImages(storages, limitbytes, timeout, mode);
 		return;
 	}
 #endif
@@ -2312,8 +2396,8 @@ void TVPTouchImages(const std::vector<ttstr> & storages, tjs_int64 limit,
 			first = false;
 			statusstr += storages[count];
 
-			TVPLoadGraphic(&tmp, storages[count++], TVP_clNone,
-				0, 0, glmNormal, NULL); // load image
+			TVPLoadGraphic(&tmp, storages[count++], keyidx,
+				0, 0, mode, NULL); // load image
 
 			// get image size
 			tTVPGraphicImageData * data = new tTVPGraphicImageData();
@@ -2349,8 +2433,8 @@ void TVPTouchImages(const std::vector<ttstr> & storages, tjs_int64 limit,
 		std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
 		tTVPGraphicsSearchData searchdata;
 		searchdata.Name = TVPNormalizeStorageName(storages[count]);
-		searchdata.KeyIdx = TVP_clNone;
-		searchdata.Mode = glmNormal;
+		searchdata.KeyIdx = keyidx;
+		searchdata.Mode = mode;
 		searchdata.DesW = 0;
 		searchdata.DesH = 0;
 

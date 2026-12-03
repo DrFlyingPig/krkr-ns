@@ -4,6 +4,7 @@
 #define rotatebaseH
 
 #include "tjsCommHead.h"
+#include "TransIntf.h"
 
 //---------------------------------------------------------------------------
 struct tPoint
@@ -36,7 +37,7 @@ struct tRotateDrawData
     tRotateDrawRegionData region[5];
 };
 //---------------------------------------------------------------------------
-class tTVPBaseRotateTransHandler : public iTVPDivisibleTransHandler
+class tTVPBaseRotateTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
     //	回転を行うトランジションハンドラ基底クラスの実装
 

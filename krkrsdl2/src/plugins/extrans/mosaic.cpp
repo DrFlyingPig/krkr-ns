@@ -20,7 +20,7 @@
         注意
 */
 //---------------------------------------------------------------------------
-class tTVPMosaicTransHandler : public iTVPDivisibleTransHandler
+class tTVPMosaicTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
     //	'モザイク' トランジションハンドラクラスの実装
 

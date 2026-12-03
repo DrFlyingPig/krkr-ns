@@ -65,6 +65,7 @@ enum tTVPGraphicLoadMode
 	glmGrayscale, // grayscale 8bit mode
 	glmNormalRGBA // normal, ie. 32bit ABGR(big endian. little endian : RGBA) graphic, GPU native format.
 };
+constexpr tjs_uint32 TVPTransitionRuleColorKey = 0x02ffffff;
 /*]*/
 
 typedef void (*tTVPGraphicLoadingHandler)(void* formatdata,
@@ -177,6 +178,11 @@ extern void TVPLoadTLG(void* formatdata, void *callbackdata, tTVPGraphicSizeCall
 extern void TVPLoadWEBP(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback sizecallback,
 	tTVPGraphicScanLineCallback scanlinecallback, tTVPMetaInfoPushCallback metainfopushcallback,
 	tTJSBinaryStream *src, tjs_int keyidx, tTVPGraphicLoadMode mode);
+#ifdef __SWITCH__
+bool TVPCanDecodeWebPToBitmap(void *callbackdata, tTVPGraphicSizeCallback sizecallback,
+	tTVPGraphicScanLineCallback scanlinecallback, tjs_uint width, tjs_uint height, bool &unpadding);
+void TVPCommitDecodedWebP(void *callbackdata, const tTVPBaseBitmap &bitmap);
+#endif
 #endif
 //---------------------------------------------------------------------------
 
@@ -263,7 +269,7 @@ TJS_EXP_FUNC_DEF(void, TVPClearGraphicCache, ());
 
 
 extern void TVPTouchImages(const std::vector<ttstr> & storages, tjs_int64 limit,
-	tjs_uint64 timeout);
+	tjs_uint64 timeout, tTVPGraphicLoadMode mode = glmNormal);
 
 //---------------------------------------------------------------------------
 
@@ -453,13 +459,14 @@ struct tTVPGraphicMetaInfoPair
 
 extern iTJSDispatch2 * TVPMetaInfoPairsToDictionary( std::vector<tTVPGraphicMetaInfoPair> *vec );
 extern void TVPPushGraphicCache( const ttstr& nname, tTVPBaseBitmap* bmp,
-	std::vector<tTVPGraphicMetaInfoPair>* meta );
+	std::vector<tTVPGraphicMetaInfoPair>* meta, tTVPGraphicLoadMode mode = glmNormal );
 extern tTVPGraphicHandlerType* TVPGetGraphicLoadHandler( const ttstr& ext );
 extern bool TVPCheckImageCache( const ttstr& nname, tTVPBaseBitmap* dest,
 	tTVPGraphicLoadMode mode, tjs_uint dw, tjs_uint dh, tjs_int32 keyidx,
 	iTJSDispatch2** metainfo );
 extern bool TVPHasImageCache( const ttstr& nname, tTVPGraphicLoadMode mode,
 	tjs_uint dw, tjs_uint dh, tjs_int32 keyidx );
+extern void TVPPrioritizeGraphicPrefetchOnCompact(std::vector<ttstr> names);
 extern void TVPLoadImageHeader( const ttstr & storagename, iTJSDispatch2** dic );
 extern void TVPSaveImage( const ttstr & storagename, const ttstr & mode, const tTVPBaseBitmap* image, iTJSDispatch2* meta );
 extern bool TVPGetSaveOption( const ttstr & type, iTJSDispatch2** dic );

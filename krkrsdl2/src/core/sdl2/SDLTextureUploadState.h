@@ -12,6 +12,7 @@ class TVPSDLTextureUploadState
 
 public:
     void Invalidate() { contentValid = false; }
+    bool HasContent() const { return contentValid; }
 
     int Upload(SDL_Renderer* renderer, SDL_Texture* texture, SDL_Surface* surface,
                SDL_Rect& uploadRect, bool surfaceWritten)

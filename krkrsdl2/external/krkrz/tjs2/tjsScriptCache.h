@@ -16,6 +16,10 @@
 #include "tjsHashSearch.h"
 #include "tjsUtils.h"
 
+#ifdef __SWITCH__
+#include <array>
+#include <vector>
+#endif
 
 namespace TJS
 {
@@ -60,6 +64,11 @@ private:
 		tCache;
 
 	tCache Cache;
+
+#ifdef __SWITCH__
+	std::array<std::vector<tjs_uint8>, 5> FontPropertyByteCode;
+	bool EvalFontProperty(const ttstr &source, iTJSDispatch2 *context);
+#endif
 
 public:
 	tTJSScriptCache(tTJS *owner);

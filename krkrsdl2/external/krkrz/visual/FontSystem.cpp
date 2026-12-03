@@ -103,6 +103,7 @@ tjs_string FontSystem::GetBeingFont(tjs_string fonts) {
 void FontSystem::AddExtraFont( const tjs_string& storage, std::vector<ttstr>* faces ) {
 	std::vector<tjs_string> loadface;
 	if( GetCurrentRasterizer()->AddFont( storage, &loadface ) ) {
+		++CatalogRevision;
 		for( auto i = loadface.begin(); i != loadface.end(); ++i ) {
 			AddFont( *i );
 		}
@@ -121,6 +122,7 @@ const tjs_char* FontSystem::GetDefaultFontName() const {
 void FontSystem::SetDefaultFontName( const tjs_char* name ) {
 	TVPSetDefaultFontName( name );
 	DefaultFont.Face = ttstr(TVPGetDefaultFontName());
+	++CatalogRevision;
 }
 //---------------------------------------------------------------------------
 void FontSystem::GetFontList(std::vector<ttstr> & list, tjs_uint32 flags, const struct tTVPFont & font ) {

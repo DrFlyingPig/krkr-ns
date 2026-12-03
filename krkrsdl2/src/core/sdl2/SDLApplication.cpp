@@ -33,6 +33,7 @@
 #include "SDLBitmapCompletion.h"
 #ifdef __SWITCH__
 #include "SDLBitmapCompositor.h"
+#include "SwitchGamepad.h"
 #endif
 #include "SDLBitmapBridge.h"
 #include "SDLTextureUploadState.h"
@@ -268,6 +269,12 @@ void krkrsdl2_logf_deferred_impl(const char *fmt, ...)
 	va_end(ap);
 }
 
+bool krkrsdl2_cursor_trace_enabled()
+{
+	static const bool enabled = access(KRKRNS_BASE_A "/cursor-trace.txt", F_OK) == 0;
+	return enabled;
+}
+
 #ifdef KRKRNS_GAME_LOG_BATCH
 void krkrsdl2_logf_game_impl(const char *fmt, ...)
 {
@@ -475,6 +482,27 @@ double krkrsdl2_prof_emote_lock_last()
 	return g_krkrns_emote_lock_last_ms.load(std::memory_order_relaxed);
 }
 
+// Readbacks happen on the render thread only, so a plain double is enough and
+// avoids the floating-point std::atomic arithmetic that this libstdc++ lacks.
+double g_krkrns_emote_pixel_read_ms = 0.0;
+
+void krkrsdl2_prof_emote_pixel_read(double ms)
+{
+	g_krkrns_emote_pixel_read_ms += ms;
+}
+
+double krkrsdl2_prof_emote_pixel_read_take()
+{
+	const double total = g_krkrns_emote_pixel_read_ms;
+	g_krkrns_emote_pixel_read_ms = 0.0;
+	return total;
+}
+
+double krkrsdl2_prof_emote_pixel_read_peek()
+{
+	return g_krkrns_emote_pixel_read_ms;
+}
+
 void krkrsdl2_prof_emote_convert(double ms)
 {
 	g_krkrns_prof.emote_cvt_ms += ms;
@@ -670,8 +698,87 @@ std::set<std::pair<SDL_JoystickID, Uint8>> krkrns_menu_consumed_controller_butto
 std::set<std::pair<SDL_JoystickID, Uint8>> krkrns_menu_consumed_joystick_buttons;
 std::set<std::pair<SDL_TouchID, SDL_FingerID>> krkrns_menu_consumed_fingers;
 }
+#ifndef __SWITCH__
 static SDL_GameController **sdl_controllers = nullptr;
 static int sdl_controller_num = 0;
+#endif
+
+#ifdef __SWITCH__
+namespace gp = krkrns::gamepad;
+enum class GamepadMode { Inactive, Launcher, Game, Menu };
+enum class GamepadCursorMove { Direct, Seek, Center };
+static struct SwitchGamepadSession
+{
+	gp::Reader reader;
+	TVPWindowWindow *window = nullptr;
+	GamepadMode mode = GamepadMode::Inactive;
+	gp::Buttons buttons = 0, directions = 0, stickDirection = 0, arrowPresses = 0;
+	gp::Repeat navigationRepeat, wheelRepeat;
+	Uint32 tick = 0, cursorDeadline = 0;
+	bool skipHeld = false, cursorVisible = false;
+	bool cursorWaitForNeutral = false, cursorMoving = false;
+	Uint32 mouseButtons = 0;
+	Uint32 snapCheckDue = 0;
+	SDL_Point cursor{-1, -1};
+	SDL_Point cursorAim{};
+	SDL_Point cursorCanvas{};
+	SDL_Rect cursorBounds{};
+	gp::Stick intendedCursor;
+	gp::CursorSnap snap;
+} switchPad;
+static constexpr Uint32 SwitchPadMouseId = SDL_TOUCH_MOUSEID - 1;
+static unsigned switchPadGeneration = 0;
+static bool switchPadNeedsRebase = false;
+static gp::Buttons keyboardArrows = 0, mirroredArrows = 0;
+
+static void switch_gamepad_applet_event(AppletHookType type, void *)
+{
+	if (type == AppletHookType_OnFocusState || type == AppletHookType_OnResume ||
+		type == AppletHookType_OnOperationMode)
+		switchPadNeedsRebase = true;
+}
+
+struct GamepadDirection
+{
+	gp::Buttons button;
+	SDL_Scancode scancode;
+	SDL_Keycode key;
+};
+static constexpr GamepadDirection gamepadDirections[] = {
+	{gp::Up, SDL_SCANCODE_UP, SDLK_UP}, {gp::Down, SDL_SCANCODE_DOWN, SDLK_DOWN},
+	{gp::Left, SDL_SCANCODE_LEFT, SDLK_LEFT}, {gp::Right, SDL_SCANCODE_RIGHT, SDLK_RIGHT}
+};
+
+static bool consume_mirrored_pad_arrow(const SDL_Event &event)
+{
+	if (event.type != SDL_KEYDOWN && event.type != SDL_KEYUP) return false;
+	for (const auto &direction : gamepadDirections)
+	{
+		const auto button = direction.button;
+		if (event.key.keysym.scancode != direction.scancode) continue;
+		if (event.type == SDL_KEYUP)
+		{
+			const bool mirrored = (mirroredArrows & button) != 0;
+			mirroredArrows &= ~button;
+			keyboardArrows &= ~button;
+			return mirrored;
+		}
+		if (keyboardArrows & button) return false;
+		if (mirroredArrows & button) return true;
+		// An emulator can forward one host key to both the guest D-pad and
+		// the guest USB keyboard. Keep independent and modified keys usable.
+		if (!(event.key.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_SHIFT | KMOD_GUI)) &&
+			((switchPad.buttons | switchPad.arrowPresses) & button))
+		{
+			mirroredArrows |= button;
+			return true;
+		}
+		keyboardArrows |= button;
+		break;
+	}
+	return false;
+}
+#endif
 
 #if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
 static void process_events();
@@ -694,6 +801,7 @@ extern bool krkrsdl2_trace_keep_marker;
 static int sdl_event_watch(void *userdata, SDL_Event *in_event);
 #endif
 
+#ifndef __SWITCH__
 static void refresh_controllers()
 {
 #if defined(__IPHONEOS__) || defined(__ANDROID__)
@@ -721,9 +829,9 @@ static void refresh_controllers()
 		sdl_controllers = nullptr;
 	}
 	sdl_controller_num = SDL_NumJoysticks();
-	if (sdl_controller_num)
+	if (sdl_controller_num > 0)
 	{
-		sdl_controllers = (SDL_GameController**)SDL_malloc(sizeof(SDL_GameController*) * sdl_controller_num);
+		sdl_controllers = (SDL_GameController**)SDL_calloc(sdl_controller_num, sizeof(SDL_GameController*));
 		if (!sdl_controllers)
 		{
 			sdl_controller_num = 0;
@@ -744,146 +852,14 @@ static void refresh_controllers()
 	}
 }
 
-#ifdef __SWITCH__
-// ---- KRKR-ns patch: gamepad -> mouse/keyboard event synthesis ----
-// KAG games are driven by mouse clicks and by Enter / Space / Escape / arrow
-// key events, and the Switch SDL2 driver only reports controller buttons and
-// axes.  Poll the opened SDL_GameController(s) every frame and drive both:
-// the left stick moves the (SDL) mouse cursor, while the d-pad and the face
-// buttons synthesize the key events KAG's own menu and dialog navigation is
-// built on (MainWindow.onKeyUp -> ActiveObj.KeyUpAction).
-#define NS_GP_DEADZONE 8000
-#define NS_GP_STICK_PX_PER_FRAME 14.0f
-
-enum {
-	NS_GP_BTN_A = 0, NS_GP_BTN_B, NS_GP_BTN_X, NS_GP_BTN_Y,
-	NS_GP_BTN_BACK, NS_GP_BTN_START, NS_GP_BTN_LSTICK, NS_GP_BTN_RSTICK,
-	NS_GP_BTN_LSHOULDER, NS_GP_BTN_RSHOULDER,
-	NS_GP_BTN_DPAD_UP, NS_GP_BTN_DPAD_DOWN, NS_GP_BTN_DPAD_LEFT, NS_GP_BTN_DPAD_RIGHT,
-	NS_GP_BTN_COUNT
-};
-struct ns_gamepad_state_t
-{
-	bool left_down = false;  // synthetic left mouse button held
-	bool right_down = false; // synthetic right mouse button held
-	int mouse_x = -1;        // cursor in window pixel coords
-	int mouse_y = -1;
-};
-static ns_gamepad_state_t ns_gp;
-static Uint16 ns_gp_prev_buttons = 0;
-static Uint16 ns_gp_menu_face_buttons = 0;
-static Uint16 ns_gp_native_face_buttons = 0;
-static const SDL_GameControllerButton ns_gp_button_map[NS_GP_BTN_COUNT] = {
-	SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X,
-	SDL_CONTROLLER_BUTTON_Y, SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_START,
-	SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK,
-	SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
-	SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
-	SDL_CONTROLLER_BUTTON_DPAD_LEFT, SDL_CONTROLLER_BUTTON_DPAD_RIGHT
-};
-
-static Uint16 ns_gp_read_buttons(SDL_GameController *c)
-{
-	Uint16 bits = 0;
-	for (int i = 0; i < NS_GP_BTN_COUNT; i += 1)
-	{
-		if (SDL_GameControllerGetButton(c, ns_gp_button_map[i]))
-		{
-			bits |= (Uint16)(1 << i);
-		}
-	}
-	return bits;
-}
-
-static void ns_gp_move_cursor(SDL_Window *window, int x, int y)
-{
-	// The pad's virtual cursor has to move the SDL cursor itself.  The engine
-	// reads the cursor back from SDL (Window.getCursorPos -> SDL_GetMouseState,
-	// see TVPWindowWindow::GetCursorPos), and an event injected with
-	// SDL_PushEvent does not touch that state: the pad "moved" for nobody, and
-	// KAG's per-frame hit test -- BaseLayer.GetProvincePixel() reads
-	// MainWnd.PrimaryLayer.cursorX/cursorY -- kept testing the position the
-	// last real mouse or touch had left behind, so no menu could be operated.
-	// Warping makes SDL own the position again and emit the motion event the
-	// engine's own pipeline expects.
-	static int lastX = -1, lastY = -1;
-	if (x == lastX && y == lastY)
-	{
-		return;
-	}
-	lastX = x;
-	lastY = y;
-	g_krkrns_prof.gp_push_motion++;
-	SDL_WarpMouseInWindow(window, x, y);
-}
-
-static void ns_gp_push_mouse_button(SDL_Window *window, Uint8 state, Uint8 button)
-{
-	g_krkrns_prof.gp_push_button++;
-	SDL_Event ev;
-	SDL_zero(ev);
-	ev.type = (state == SDL_PRESSED) ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
-	ev.button.windowID = SDL_GetWindowID(window);
-	ev.button.state = state;
-	ev.button.button = button;
-	ev.button.x = ns_gp.mouse_x;
-	ev.button.y = ns_gp.mouse_y;
-	ev.button.clicks = 1;
-	SDL_PushEvent(&ev);
-}
-
-static void ns_gp_push_key(SDL_Window *window, Uint8 state, SDL_Scancode scancode, bool menuOwned = false)
-{
-	g_krkrns_prof.gp_push_key++;
-	KRKRNS_LOG("[keytrace] synth push %s sc=%d",
-		state == SDL_PRESSED ? "KD" : "KU", (int)scancode);
-	SDL_Event ev;
-	SDL_zero(ev);
-	ev.type = (state == SDL_PRESSED) ? SDL_KEYDOWN : SDL_KEYUP;
-	ev.key.windowID = SDL_GetWindowID(window);
-	ev.key.state = state;
-	ev.key.repeat = 0;
-	// Mark the event as ours (SDL leaves padding untouched): the poll loop
-	// drops REAL arrow-key events, and only this marker lets a synthesized
-	// arrow through it.
-	ev.key.padding2 = 0xA5;
-	ev.key.padding3 = menuOwned ? 0xA6 : 0;
-	ev.key.keysym.scancode = scancode;
-	ev.key.keysym.sym = SDL_GetKeyFromScancode(scancode);
-	ev.key.keysym.mod = KMOD_NONE;
-	SDL_PushEvent(&ev);
-}
-
-static void ns_gp_push_mouse_wheel(SDL_Window *window, Sint32 y)
-{
-	SDL_Event ev;
-	SDL_zero(ev);
-	ev.type = SDL_MOUSEWHEEL;
-	ev.wheel.windowID = SDL_GetWindowID(window);
-	ev.wheel.x = 0;
-	ev.wheel.y = y;
-	ev.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
-	SDL_PushEvent(&ev);
-}
-#endif
-
-static Uint8 vk_key_to_sdl_gamecontrollerbutton(tjs_uint key)
+static SDL_GameControllerButton vk_key_to_sdl_gamecontrollerbutton(tjs_uint key)
 {
 	switch (key)
 	{
-#ifdef __SWITCH__
-		// SDL uses Xbox face-button positions on Switch.  Keep Kirikiri's
-		// PAD1..PAD4 semantic order as Nintendo A, B, X, Y.
-		case VK_PAD1: return SDL_CONTROLLER_BUTTON_B;
-		case VK_PAD2: return SDL_CONTROLLER_BUTTON_A;
-		case VK_PAD3: return SDL_CONTROLLER_BUTTON_Y;
-		case VK_PAD4: return SDL_CONTROLLER_BUTTON_X;
-#else
 		case VK_PAD1: return SDL_CONTROLLER_BUTTON_A;
 		case VK_PAD2: return SDL_CONTROLLER_BUTTON_B;
 		case VK_PAD3: return SDL_CONTROLLER_BUTTON_X;
 		case VK_PAD4: return SDL_CONTROLLER_BUTTON_Y;
-#endif
 		case VK_PAD7: return SDL_CONTROLLER_BUTTON_BACK;
 		case VK_PAD8: return SDL_CONTROLLER_BUTTON_START;
 		case VK_PAD9: return SDL_CONTROLLER_BUTTON_LEFTSTICK;
@@ -894,7 +870,7 @@ static Uint8 vk_key_to_sdl_gamecontrollerbutton(tjs_uint key)
 		case VK_PADDOWN: return SDL_CONTROLLER_BUTTON_DPAD_DOWN;
 		case VK_PADLEFT: return SDL_CONTROLLER_BUTTON_DPAD_LEFT;
 		case VK_PADRIGHT: return SDL_CONTROLLER_BUTTON_DPAD_RIGHT;
-		default: return 0;
+		default: return SDL_CONTROLLER_BUTTON_INVALID;
 	}
 }
 
@@ -902,17 +878,10 @@ static tjs_uint sdl_gamecontrollerbutton_to_vk_key(Uint8 key)
 {
 	switch (key)
 	{
-#ifdef __SWITCH__
-		case SDL_CONTROLLER_BUTTON_A: return VK_PAD2;
-		case SDL_CONTROLLER_BUTTON_B: return VK_PAD1;
-		case SDL_CONTROLLER_BUTTON_X: return VK_PAD4;
-		case SDL_CONTROLLER_BUTTON_Y: return VK_PAD3;
-#else
 		case SDL_CONTROLLER_BUTTON_A: return VK_PAD1;
 		case SDL_CONTROLLER_BUTTON_B: return VK_PAD2;
 		case SDL_CONTROLLER_BUTTON_X: return VK_PAD3;
 		case SDL_CONTROLLER_BUTTON_Y: return VK_PAD4;
-#endif
 		case SDL_CONTROLLER_BUTTON_BACK: return VK_PAD7;
 		case SDL_CONTROLLER_BUTTON_START: return VK_PAD8;
 		case SDL_CONTROLLER_BUTTON_LEFTSTICK: return VK_PAD9;
@@ -926,6 +895,8 @@ static tjs_uint sdl_gamecontrollerbutton_to_vk_key(Uint8 key)
 		default: return 0;
 	}
 }
+
+#endif
 
 #ifdef MK_SHIFT
 #undef MK_SHIFT
@@ -1332,6 +1303,7 @@ protected:
 	bool traceCapturePending = false;
 	bool gpuResidentPresentLogged = false;
 	bool cachedFrameReady = false;
+	bool needsCursorPresentation = false;
 	/* Shadow of the last uploaded surface content. The engine's update_rect
 	   under-reports scene switches, so the upload damage is derived from
 	   actual pixel differences instead of that rect. */
@@ -1339,6 +1311,10 @@ protected:
 	int uploadShadowW = 0;
 	int uploadShadowH = 0;
 	TVPSDLTextureUploadState textureUploadState;
+#ifdef __SWITCH__
+	bool displayTextureTarget = false;
+	SDL_Texture* CreateDisplayTexture(int width, int height);
+#endif
 #endif
 #ifdef KRKRZ_ENABLE_CANVAS
 	tTVPOpenGLScreen *openGlScreen;
@@ -1366,9 +1342,10 @@ protected:
 	int frameStartMouseX;
 	int frameStartMouseY;
 	bool redispatchingPointer;
-	std::set<std::pair<SDL_Keycode, bool>> menuRealArrowsThisPoll;
-	std::set<std::pair<SDL_Keycode, bool>> menuPadArrowsThisPoll;
 	bool menuInputOwnedThisPoll = false;
+#ifdef __SWITCH__
+	bool dialogueCursorCenterPending = false;
+#endif
 
 #ifdef KRKRSDL2_ENABLE_ZOOM
 	tTVPRect FullScreenDestRect;
@@ -1405,9 +1382,18 @@ public:
 	   content layer exists at all, and with what size -- which a per-frame pixel
 	   diff cannot tell apart from "present but empty". */
 	void krkrsdl2_dump_layer_tree();
-	/* KRKR-ns patch: gamepad -> mouse/keyboard synthesis from polling and edges */
+	void RequestDialogueCursorCenter() { dialogueCursorCenterPending = true; }
 	void switch_process_gamepad_input();
-	void switch_process_gamepad_button(int button, bool pressed);
+	void switch_cancel_gamepad_input(gp::Buttons buttons);
+	void switch_gamepad_key(SDL_Scancode key);
+	void switch_launcher_pad_key(tjs_uint key);
+	void switch_gamepad_wheel(int direction);
+	void switch_gamepad_pointer(bool down, Uint8 button);
+	bool switch_move_gamepad_cursor(gp::Stick velocity, float seconds, GamepadCursorMove move);
+	bool switch_update_gamepad_snap(const SDL_Rect &bounds, gp::Stick velocity);
+	SDL_Point switch_gamepad_cursor_aim(SDL_Point position) const;
+	void switch_hide_gamepad_cursor();
+	void switch_draw_gamepad_cursor();
 	/* KRKR-ns patch: mark the whole compose surface as damaged so the next
 	   frame re-uploads every pixel. Any (re)created SDL_TEXTUREACCESS_STREAMING
 	   texture starts as undefined/black content, and the engine only reports
@@ -1546,7 +1532,7 @@ public:
 	/* The hosted child that currently owns input (modal), or null. */
 	TVPWindowWindow *hosted_modal_child();
 	TVPWindowWindow *PresentationOwner();
-	void RequestHostPresentation();
+	void RequestHostPresentation(bool cursorOnly = false);
 	void DrawHostedLayer(TVPWindowWindow *child, int logicalWidth, int logicalHeight);
 	void DrawHostedPresentation();
 	bool PresentCompletedFrame(bool gpuPresented, bool presentationOwner);
@@ -1616,10 +1602,7 @@ public:
 	void flush_deferred_pointer_buttons();
 	void begin_menu_input_poll() {
 		this->menuInputOwnedThisPoll = false;
-		this->menuRealArrowsThisPoll.clear();
-		this->menuPadArrowsThisPoll.clear();
 	}
-	bool consume_menu_arrow_input(const SDL_Event &event);
 	bool consume_menu_input(const SDL_Event &event);
 	void discard_menu_pointer_buttons(const std::vector<SDL_Event> &events, size_t first = 0);
 	bool window_receive_event_input(SDL_Event event);
@@ -1630,6 +1613,27 @@ SDL_Renderer *TVPGetPrimarySDLRenderer(void)
 	TVPWindowWindow *window = _currentWindowWindow ? _currentWindowWindow : _lastWindowWindow;
 	return window ? window->GetSDLRenderer() : nullptr;
 }
+
+#ifdef __SWITCH__
+SDL_Texture* TVPWindowWindow::CreateDisplayTexture(int width, int height)
+{
+	static const bool useStaging = access(KRKRNS_BASE_A "/fullframe-upload.txt", F_OK) != 0 &&
+		access(KRKRNS_BASE_A "/diffrows-upload.txt", F_OK) != 0;
+	displayTextureTarget = false;
+	if (useStaging && !hostWindow && krkrsdl2_force_software_composition() &&
+		krkrsdl2_emote_gpu_allowed() && krkrns::GetBitmapCompositor().Renderer() == renderer)
+	{
+		if (auto* target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB888,
+			SDL_TEXTUREACCESS_TARGET, width, height))
+		{
+			displayTextureTarget = true;
+			KRKRNS_LOG("[win] display staging enabled %dx%d", width, height);
+			return target;
+		}
+	}
+	return SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, width, height);
+}
+#endif
 
 TVPWindowWindow::TVPWindowWindow(tTJSNI_Window *w)
 {
@@ -1666,7 +1670,12 @@ TVPWindowWindow::TVPWindowWindow(tTJSNI_Window *w)
 			TVPThrowExceptionMessage(TJS_W("Cannot initialize SDL video subsystem: %1"), ttstr(SDL_GetError()));
 		}
 		KRKRNS_LOG("[ns] SDL_Init(VIDEO) ok, SDL_GetError=[%s]", SDL_GetError() ? SDL_GetError() : "");
+#ifdef __SWITCH__
+		padConfigureInput(8, HidNpadStyleSet_NpadStandard);
+		hidSetNpadJoyHoldType(HidNpadJoyHoldType_Horizontal);
+#else
 		refresh_controllers();
+#endif
 	}
 
 	int new_window_x = SDL_WINDOWPOS_UNDEFINED;
@@ -1898,7 +1907,7 @@ else
 			int cw = new_window_w;
 			int ch = new_window_h;
 			if (cw <= 0 || ch <= 0) { cw = 1280; ch = 720; }
-			this->texture = SDL_CreateTexture(this->renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
+			this->texture = this->CreateDisplayTexture(cw, ch);
 			KRKRNS_LOG("[win] pre-created texture %p %dx%d", (void*)this->texture, cw, ch);
 			this->surface = SDL_CreateRGBSurface(0, cw, ch, 32, 0x00ff0000, 0x0000ff00, 0x000000ff, 0);
 			KRKRNS_LOG("[win] pre-created surface %p %dx%d", (void*)this->surface, cw, ch);
@@ -1929,6 +1938,11 @@ else
 TVPWindowWindow::~TVPWindowWindow()
 {
 #ifdef __SWITCH__
+	if (switchPad.window == this)
+	{
+		switchPad = {};
+		++switchPadGeneration;
+	}
 	TVPWindowWindow *presentationHost = this->hostWindow;
 #endif
 	// KRKR-ns diagnostic: the in-process engine restart depends on this running.
@@ -2042,7 +2056,11 @@ void TVPWindowWindow::SetPaintBoxSize(tjs_int w, tjs_int h)
 			SDL_DestroyTexture(this->texture);
 			this->texture = nullptr;
 		}
+#ifdef __SWITCH__
+		this->texture = this->CreateDisplayTexture(w, h);
+#else
 		this->texture = SDL_CreateTexture(this->renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, w, h);
+#endif
 		if (!this->texture)
 		{
 			TVPThrowExceptionMessage(TJS_W("Cannot create texture texture: %1"), ttstr(SDL_GetError()));
@@ -2213,12 +2231,16 @@ TVPWindowWindow *TVPWindowWindow::PresentationOwner()
 	return host;
 }
 
-void TVPWindowWindow::RequestHostPresentation()
+void TVPWindowWindow::RequestHostPresentation(bool cursorOnly)
 {
 	TVPWindowWindow *host = this->hostWindow ? this->hostWindow : this;
 	if (std::find(krkrsdl2_live_windows.begin(), krkrsdl2_live_windows.end(), host) == krkrsdl2_live_windows.end())
 		return;
-	if (auto *presenter = host->PresentationOwner()) presenter->needsGraphicUpdate = true;
+	if (auto *presenter = host->PresentationOwner())
+	{
+		if (cursorOnly) presenter->needsCursorPresentation = true;
+		else presenter->needsGraphicUpdate = true;
+	}
 }
 
 void TVPWindowWindow::DrawHostedLayer(TVPWindowWindow *child, int logicalWidth, int logicalHeight)
@@ -2261,6 +2283,7 @@ bool TVPWindowWindow::PresentCompletedFrame(bool gpuPresented, bool presentation
 	// Legacy direct-GL composition already swapped. SDL owns the swap in the
 	// ordinary path, with exactly one owner for the whole hosted-window stack.
 	if (!gpuPresented) {
+		this->switch_draw_gamepad_cursor();
 		KrkrNSPerfScope perfPresent(KrkrNSPerfOp::Present);
 		SDL_RenderPresent(this->renderer);
 	}
@@ -2414,6 +2437,22 @@ void TVPWindowWindow::GetCursorPos(tjs_int &x, tjs_int &y)
 	SDL_GetMouseState(&new_x, &new_y);
 	if (this->renderer)
 	{
+#ifdef __SWITCH__
+		if (switchPad.window == this && switchPad.mode == GamepadMode::Game &&
+			new_x == switchPad.cursor.x && new_y == switchPad.cursor.y)
+		{
+			const auto aim = this->switch_gamepad_cursor_aim({new_x, new_y});
+			x = aim.x;
+			y = aim.y;
+			if (this->hostWindow && this->hostDst.w > 0)
+			{
+				x -= this->hostDst.x;
+				y -= this->hostDst.y;
+			}
+			this->TranslateWindowToDrawArea(x, y);
+			return;
+		}
+#endif
 #ifdef KRKRSDL2_ENABLE_ZOOM
 		this->TranslateWindowToDrawArea(new_x, new_y);
 #else
@@ -3141,7 +3180,7 @@ void TVPWindowWindow::InvalidateFullSurface(bool recreateTexture)
 		r.top = 0;
 		r.right = this->surface->w;
 		r.bottom = this->surface->h;
-		this->bitmapCompletion->update_rect.do_union(r);
+		this->bitmapCompletion->AddUpdateRect(r);
 		g_krkrns_prof.req_invalidate++;
 		if (this->needsGraphicUpdate) g_krkrns_prof.req_coalesced++;
 		this->needsGraphicUpdate = true;
@@ -3426,8 +3465,16 @@ void TVPWindowWindow::TickBeat()
 #ifdef __SWITCH__
 	TVPWindowWindow *presenter = this->PresentationOwner();
 	const bool presentationOwner = presenter == this;
+	// The pad cursor is drawn after the cached game texture. A change to
+	// it alone must not run the surface upload or consume composition damage.
+	const bool reuseCachedFrame = this->needsCursorPresentation && !this->needsGraphicUpdate &&
+		this->cachedFrameReady && !krkrsdl2_glc_enabled();
+	const bool needsPresentation = this->needsGraphicUpdate || this->needsCursorPresentation;
+#else
+	constexpr bool reuseCachedFrame = false;
+	const bool needsPresentation = this->needsGraphicUpdate;
 #endif
-	if (this->needsGraphicUpdate)
+	if (needsPresentation)
 	{
 		if (this->bitmapCompletion)
 		{
@@ -3494,7 +3541,7 @@ void TVPWindowWindow::TickBeat()
 						SDL_GetWindowSize(this->window, &cw, &ch);
 						if (cw <= 0 || ch <= 0) { cw = 1280; ch = 720; }
 					}
-					this->texture = SDL_CreateTexture(this->renderer, SDL_PIXELFORMAT_RGB888, SDL_TEXTUREACCESS_STREAMING, cw, ch);
+					this->texture = this->CreateDisplayTexture(cw, ch);
 					KRKRNS_LOG("[win] TickBeat late texture %p %dx%d", (void*)this->texture, cw, ch);
 					this->InvalidateFullSurface();
 				}
@@ -3503,7 +3550,7 @@ void TVPWindowWindow::TickBeat()
 				{
 					// Capture on the next frame requested by the engine.
 					krkrsdl2_maybe_capture_frame(this, this->surface, this->renderer);
-					if (this->surface)
+					if (this->surface && !reuseCachedFrame)
 					{
 						static void* lastPresentSurface = (void*)-1;
 						if (lastPresentSurface != (void*)this->surface)
@@ -3765,13 +3812,37 @@ const int sw = this->surface->w;
 								if (this->bitmapCompletion && this->bitmapCompletion->ForceCPUUpload())
 									this->textureUploadState.Invalidate();
 								KrkrNSPerfScope perfUpload(KrkrNSPerfOp::TextureUpload);
-								uploadResult = this->textureUploadState.Upload(this->renderer,
-									this->texture, this->surface, rect,
-									surfaceWritten || !fullFrameUploadMode || krkrsdl2_glc_enabled() || forceTextureUpload);
-								if (uploadResult == 0 && rect.w > 0 && rect.h > 0) {
-									uploadBytes = static_cast<std::uint64_t>(rect.w) * rect.h * 4;
-									if (this->bitmapCompletion) this->bitmapCompletion->DidCPUUpload();
+								if (this->displayTextureTarget && this->textureUploadState.HasContent() &&
+									surfaceWritten && !krkrsdl2_glc_enabled())
+								{
+									uploadBytes = krkrns::GetBitmapCompositor().UploadDisplayPatch(
+										this->texture, *this->surface, writtenRect);
+									if (uploadBytes) rect = writtenRect;
 								}
+								if (!uploadBytes)
+								{
+									const bool update = surfaceWritten || !fullFrameUploadMode ||
+										krkrsdl2_glc_enabled() || forceTextureUpload;
+									uploadResult = this->textureUploadState.Upload(this->renderer,
+										this->texture, this->surface, rect, update);
+									if (uploadResult != 0 && this->displayTextureTarget)
+									{
+										// The CPU surface is authoritative. Recreate the
+										// streaming texture and restore all its pixels.
+										KRKRNS_LOG("[win] display target upload failed: %s", SDL_GetError());
+										SDL_DestroyTexture(this->texture);
+										this->displayTextureTarget = false;
+										this->texture = SDL_CreateTexture(this->renderer, SDL_PIXELFORMAT_RGB888,
+											SDL_TEXTUREACCESS_STREAMING, this->surface->w, this->surface->h);
+										this->textureUploadState.Invalidate();
+										rect = {0, 0, this->surface->w, this->surface->h};
+										uploadResult = this->textureUploadState.Upload(this->renderer,
+											this->texture, this->surface, rect, true);
+									}
+									if (uploadResult == 0)
+										uploadBytes = static_cast<std::uint64_t>(rect.w) * rect.h * 4;
+								}
+								if (uploadBytes && this->bitmapCompletion) this->bitmapCompletion->DidCPUUpload();
 								perfUpload.Bytes(uploadBytes);
 							}
 						}
@@ -4060,8 +4131,9 @@ const int sw = this->surface->w;
 #ifdef __SWITCH__
 			if (presenter && !presentationOwner && presenter->renderer == this->renderer)
 				presenter->needsGraphicUpdate = true;
+			this->needsCursorPresentation = false;
 #endif
-			this->bitmapCompletion->update_rect.clear();
+			if (!reuseCachedFrame) this->bitmapCompletion->update_rect.clear();
 			this->needsGraphicUpdate = false;
 		}
 	}
@@ -4867,13 +4939,6 @@ void TVPWindowWindow::window_receive_event(SDL_Event event)
 					}
 					return;
 				}
-				case SDL_CONTROLLERDEVICEADDED:
-				case SDL_CONTROLLERDEVICEREMOVED:
-				case SDL_CONTROLLERDEVICEREMAPPED:
-				{
-					refresh_controllers();
-					return;
-				}
 				case SDL_WINDOWEVENT:
 				{
 					switch (event.window.event)
@@ -5021,6 +5086,14 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 	}
 	if (this->window && this->hasDrawn)
 	{
+#ifdef __SWITCH__
+		if (isPointerButton && event.button.which == SwitchPadMouseId && switchPad.window == this)
+		{
+			const Uint32 button = SDL_BUTTON(event.button.button);
+			if (event.type == SDL_MOUSEBUTTONDOWN) switchPad.mouseButtons |= button;
+			else switchPad.mouseButtons &= ~button;
+		}
+#endif
 		tjs_uint32 s = TVP_TShiftState_To_uint32(GetShiftState());
 		s |= GetMouseButtonState();
 		if (this->TJSNativeInstance->CanDeliverEvents())
@@ -5075,9 +5148,22 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 						switch (event.type)
 						{
 							case SDL_MOUSEBUTTONDOWN:
+#ifdef __SWITCH__
+								// SDL can dispatch both a finger press and its synthesized mouse press.
+								if (event.button.which != SDL_TOUCH_MOUSEID)
+									this->TJSNativeInstance->NotePointerInput();
+#endif
 								TVPPostInputEvent(new tTVPOnMouseDownInputEvent(this->TJSNativeInstance, this->lastMouseX, this->lastMouseY, btn, s));
 								break;
 							case SDL_MOUSEBUTTONUP:
+#ifdef __SWITCH__
+								// A pad right click should only reach the game's right-button handler.
+								if (event.button.which == SwitchPadMouseId && event.button.button == SDL_BUTTON_RIGHT)
+								{
+									TVPPostInputEvent(new tTVPOnMouseUpInputEvent(this->TJSNativeInstance, this->lastMouseX, this->lastMouseY, btn, s));
+									break;
+								}
+#endif
 								if (event.button.clicks >= 2)
 								{
 									TVPPostInputEvent(new tTVPOnDoubleClickInputEvent(this->TJSNativeInstance, this->lastMouseX, this->lastMouseY));
@@ -5110,6 +5196,10 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 					switch (event.tfinger.type)
 					{
 						case SDL_FINGERDOWN:
+#ifdef __SWITCH__
+							if (event.tfinger.touchId != SDL_MOUSE_TOUCHID)
+								this->TJSNativeInstance->NotePointerInput();
+#endif
 							TVPPostInputEvent(new tTVPOnTouchDownInputEvent(this->TJSNativeInstance, event.tfinger.x, event.tfinger.y, 1, 1, event.tfinger.fingerId));
 							break;
 						case SDL_FINGERUP:
@@ -5120,28 +5210,17 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 				}
 				case SDL_MULTIGESTURE:
 				{
+#ifdef __SWITCH__
+					this->TJSNativeInstance->NotePointerInput();
+#endif
 					TVPPostInputEvent(new tTVPOnTouchScalingInputEvent(this->TJSNativeInstance, 0, event.mgesture.dDist, event.mgesture.x, event.mgesture.y, 0));
 					TVPPostInputEvent(new tTVPOnTouchRotateInputEvent(this->TJSNativeInstance, 0, event.mgesture.dTheta, event.mgesture.dDist, event.mgesture.x, event.mgesture.y, 0));
 					return true;
 				}
+#ifndef __SWITCH__
 				case SDL_CONTROLLERBUTTONDOWN:
 				case SDL_CONTROLLERBUTTONUP:
 				{
-#ifdef __SWITCH__
-					extern bool krkrsdl2_game_mode;
-					// Game sessions use the mouse/key mapping in
-					// switch_process_gamepad_input. Sending VK_PAD* as well lets
-					// a game's own pad map trigger a second shortcut (A can both
-					// click and hold Return/Ctrl for skipping). The launcher still
-					// needs native face buttons; its d-pad already uses arrows.
-					if (krkrsdl2_game_mode ||
-						(event.cbutton.button >= SDL_CONTROLLER_BUTTON_DPAD_UP &&
-						 event.cbutton.button <= SDL_CONTROLLER_BUTTON_DPAD_RIGHT))
-					{
-						KRKRNS_LOG("[keytrace] native pad swallowed btn=%d", (int)event.cbutton.button);
-						return true;
-					}
-#endif
 					switch (event.cbutton.state)
 					{
 						case SDL_PRESSED:
@@ -5157,6 +5236,7 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 					}
 					return true;
 				}
+#endif
 				case SDL_KEYDOWN:
 				{
 					if (SDL_IsTextInputActive())
@@ -5245,202 +5325,6 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 	return false;
 }
 
-#ifdef __SWITCH__
-namespace { bool krkrns_menu_is_active(); }
-
-void TVPWindowWindow::switch_process_gamepad_input()
-{
-	if (isBeingDeleted || !window || !hasDrawn)
-	{
-		return;
-	}
-	if (!sdl_controllers)
-	{
-		refresh_controllers();
-	}
-	if (!sdl_controllers || !sdl_controller_num)
-	{
-		return;
-	}
-	if (ns_gp.mouse_x < 0)
-	{
-		int w = 0, h = 0;
-		SDL_GetWindowSize(window, &w, &h);
-		ns_gp.mouse_x = (w > 0) ? w / 2 : 640;
-		ns_gp.mouse_y = (h > 0) ? h / 2 : 360;
-		ns_gp_move_cursor(window, ns_gp.mouse_x, ns_gp.mouse_y);
-	}
-	Uint16 buttons = 0;
-	int ax = 0, ay = 0;
-	for (int i = 0; i < sdl_controller_num; i += 1)
-	{
-		SDL_GameController *c = sdl_controllers[i];
-		if (!c)
-		{
-			continue;
-		}
-		buttons |= ns_gp_read_buttons(c);
-		int cax = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTX);
-		int cay = SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_LEFTY);
-		if (abs(cax) > abs(ax)) ax = cax;
-		if (abs(cay) > abs(ay)) ay = cay;
-	}
-	// left stick -> cursor motion (window pixel coords)
-	if (abs(ax) >= NS_GP_DEADZONE || abs(ay) >= NS_GP_DEADZONE)
-	{
-		int w = 0, h = 0;
-		SDL_GetWindowSize(window, &w, &h);
-		if (abs(ax) >= NS_GP_DEADZONE) ns_gp.mouse_x += (int)((float)ax / 32768.0f * NS_GP_STICK_PX_PER_FRAME);
-		if (abs(ay) >= NS_GP_DEADZONE) ns_gp.mouse_y += (int)((float)ay / 32768.0f * NS_GP_STICK_PX_PER_FRAME);
-		if (w > 0)
-		{
-			if (ns_gp.mouse_x < 0) ns_gp.mouse_x = 0;
-			else if (ns_gp.mouse_x >= w) ns_gp.mouse_x = w - 1;
-		}
-		if (h > 0)
-		{
-			if (ns_gp.mouse_y < 0) ns_gp.mouse_y = 0;
-			else if (ns_gp.mouse_y >= h) ns_gp.mouse_y = h - 1;
-		}
-		ns_gp_move_cursor(window, ns_gp.mouse_x, ns_gp.mouse_y);
-	}
-	// Poll held states, and let queued controller edges use the same mapper.
-	// A complete down/up between frames must not disappear with the raw PAD
-	// shortcut stream disabled. Shared edge state prevents duplicate actions.
-	const Uint16 changed = (Uint16)(buttons ^ ns_gp_prev_buttons);
-	if (krkrns_menu_is_active()) this->menuInputOwnedThisPoll = true;
-	for (int b = 0; b < NS_GP_BTN_COUNT; b += 1)
-	{
-		const Uint16 bit = (Uint16)(1 << b);
-		if (changed & bit) switch_process_gamepad_button(b, !!(buttons & bit));
-	}
-}
-
-void TVPWindowWindow::switch_process_gamepad_button(int b, bool pressed)
-{
-	extern bool krkrsdl2_game_mode;
-	if (isBeingDeleted || !window || !hasDrawn || b < 0 || b >= NS_GP_BTN_COUNT) return;
-	const Uint16 bit = (Uint16)(1 << b);
-	if (pressed == !!(ns_gp_prev_buttons & bit)) return;
-	if (pressed) ns_gp_prev_buttons |= bit;
-	else ns_gp_prev_buttons &= (Uint16)~bit;
-	const bool menuActive = krkrns_menu_is_active();
-	if (menuActive) this->menuInputOwnedThisPoll = true;
-	const bool faceButton = b >= NS_GP_BTN_A && b <= NS_GP_BTN_Y;
-	if (faceButton && ((pressed && menuActive) || (!pressed && (ns_gp_menu_face_buttons & bit))))
-	{
-		// A selects the highlighted row, B goes back. Keep each menu
-		// press mapped to the same key until release, even after closing;
-		// it must not become a game mouse-up at the old cursor position.
-		if (pressed) ns_gp_menu_face_buttons |= bit;
-		else ns_gp_menu_face_buttons &= (Uint16)~bit;
-		const SDL_Scancode key = b == NS_GP_BTN_A ? SDL_SCANCODE_ESCAPE :
-			b == NS_GP_BTN_X ? SDL_SCANCODE_SPACE : SDL_SCANCODE_RETURN;
-		ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, key, true);
-		return;
-	}
-	// The launcher handles native PAD1..PAD4 as Nintendo A/B/X/Y.
-	// Game-only click/Space/Enter synthesis would deliver a second action
-	// to that UI (for example X opening options and then confirming them).
-	// Keep the existing pointer/keyboard controls inside game sessions.
-	if (faceButton && (!krkrsdl2_game_mode || (ns_gp_native_face_buttons & bit)))
-	{
-		// A launcher press can start the game before A is released. Keep
-		// that release native instead of creating an unmatched game click.
-		if (pressed) ns_gp_native_face_buttons |= bit;
-		else ns_gp_native_face_buttons &= (Uint16)~bit;
-		return;
-	}
-	switch (b)
-	{
-		// IMPORTANT (NS vs Xbox face buttons): SDL_CONTROLLER_BUTTON_*
-		// follows XBOX POSITION semantics (A = bottom, B = right,
-		// X = left, Y = top). The physical Switch layout is mirrored:
-		// NS A = bottom-RIGHT, NS B = bottom, NS X = top-RIGHT, NS Y =
-		// top-LEFT. The synthesized actions are therefore swapped
-		// relative to the SDL labels to give NS-natural behavior:
-		//   NS A (right) = left click, NS B (bottom) = right click,
-		//   NS Y (left) = Space, NS X (top-right) = Enter.
-		case NS_GP_BTN_A: // SDL A (Xbox bottom) = NS B = right click = menu / back
-			ns_gp.right_down = pressed;
-			ns_gp_push_mouse_button(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_RIGHT);
-			break;
-		case NS_GP_BTN_B: // SDL B (Xbox right) = NS A = left click = confirm/advance
-			ns_gp.left_down = pressed;
-			ns_gp_push_mouse_button(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_BUTTON_LEFT);
-			break;
-		case NS_GP_BTN_X: // SDL X (Xbox left) = NS Y (top-left) = Space
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_SPACE);
-			break;
-		case NS_GP_BTN_Y: // SDL Y (Xbox top) = NS X (top-right) = Enter
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_RETURN);
-			break;
-		case NS_GP_BTN_BACK: // Minus = F5 (quick save)
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_F5);
-			break;
-		case NS_GP_BTN_START: // Plus = Escape (system menu / cancel)
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_ESCAPE);
-			break;
-		case NS_GP_BTN_LSTICK: // L3 = Ctrl (hold to skip)
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_LCTRL);
-			break;
-		case NS_GP_BTN_RSTICK: // R3 = F7 (quick load)
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_F7);
-			break;
-		case NS_GP_BTN_LSHOULDER: // L = wheel up (back log)
-			if (pressed) ns_gp_push_mouse_wheel(window, 1);
-			break;
-		case NS_GP_BTN_RSHOULDER: // R = wheel down (advance)
-			if (pressed) ns_gp_push_mouse_wheel(window, -1);
-			break;
-		// d-pad = the arrow keys KAG navigates its menus and dialogs with:
-		// MainWindow.onKeyUp hands VK_LEFT/RIGHT/UP/DOWN to the active
-		// object (a check dialog toggles Yes/No on left/right, the save
-		// screen moves the slot selection), and the object switches itself
-		// into key mode on the first one.  That path needs no cursor at all.
-		case NS_GP_BTN_DPAD_UP:
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_UP);
-			break;
-		case NS_GP_BTN_DPAD_DOWN:
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_DOWN);
-			break;
-		case NS_GP_BTN_DPAD_LEFT:
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_LEFT);
-			break;
-		case NS_GP_BTN_DPAD_RIGHT:
-			ns_gp_push_key(window, pressed ? SDL_PRESSED : SDL_RELEASED, SDL_SCANCODE_RIGHT);
-			break;
-		default:
-			break;
-	}
-}
-
-static void ns_gp_process_controller_event(const SDL_Event &event)
-{
-	if (!_currentWindowWindow ||
-		(event.type != SDL_CONTROLLERBUTTONDOWN && event.type != SDL_CONTROLLERBUTTONUP)) return;
-	int b = 0;
-	while (b < NS_GP_BTN_COUNT && ns_gp_button_map[b] != event.cbutton.button) ++b;
-	if (b == NS_GP_BTN_COUNT) return;
-	bool pressed = event.cbutton.state == SDL_PRESSED;
-	if (!pressed)
-	{
-		// The polled route combines all controllers. Releasing one pad must
-		// not release a mouse/key action still held on another controller.
-		for (int i = 0; i < sdl_controller_num; ++i)
-		{
-			SDL_GameController *c = sdl_controllers[i];
-			if (c && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(c)) != event.cbutton.which &&
-				SDL_GameControllerGetButton(c, ns_gp_button_map[b]))
-			{
-				pressed = true;
-				break;
-			}
-		}
-	}
-	_currentWindowWindow->switch_process_gamepad_button(b, pressed);
-}
-#endif
 
 namespace
 {
@@ -5476,6 +5360,586 @@ bool krkrns_menu_call(const tjs_char *name, tjs_int count, tTJSVariant **args)
 }
 }
 
+#ifdef __SWITCH__
+void TVPWindowWindow::switch_launcher_pad_key(tjs_uint key)
+{
+	// Launcher's buttons have their own pressed animation and use both edges.
+	TVPPostInputEvent(new tTVPOnKeyDownInputEvent(this->TJSNativeInstance, key, 0));
+	TVPPostInputEvent(new tTVPOnKeyPressInputEvent(this->TJSNativeInstance, key));
+	TVPPostInputEvent(new tTVPOnKeyUpInputEvent(this->TJSNativeInstance, key, 0));
+}
+
+void TVPWindowWindow::switch_gamepad_key(SDL_Scancode key)
+{
+	SDL_Event event{};
+	event.type = SDL_KEYDOWN;
+	event.key.state = SDL_PRESSED;
+	event.key.keysym.scancode = key;
+	event.key.keysym.sym = SDL_GetKeyFromScancode(key);
+	event.key.keysym.mod = static_cast<Uint16>(SDL_GetModState());
+	g_krkrns_prof.gp_push_key += 2;
+	krkrsdl2_perf_input();
+	if (this->consume_menu_input(event))
+	{
+		krkrns_menu_consumed_keys.erase(event.key.keysym.sym);
+		return;
+	}
+	this->window_receive_event_input(event);
+	event.type = SDL_KEYUP;
+	event.key.state = SDL_RELEASED;
+	this->window_receive_event_input(event);
+}
+
+static void switch_menu_pad_key(SDL_Keycode key)
+{
+	if (!krkrns_menu_is_active()) return;
+	tTJSVariant kind(TJS_W("keyDown")), value(static_cast<tjs_int>(key)), zero(0);
+	tTJSVariant *args[] = { &kind, &value, &zero, &zero };
+	krkrns_menu_call(TJS_W("__krkrnsMenuInput"), 4, args);
+}
+
+static void switch_pad_set_skip(tTJSNI_Window *window, bool held)
+{
+	if (switchPad.skipHeld == held) return;
+	switchPad.skipHeld = held;
+	if (!window) return;
+	for (const auto key : {VK_LCONTROL, VK_CONTROL})
+	{
+		if (held)
+			TVPPostInputEvent(new tTVPOnKeyDownInputEvent(window, key, TVP_SS_CTRL));
+		else
+			TVPPostInputEvent(new tTVPOnKeyUpInputEvent(window, key, 0));
+	}
+}
+
+void TVPWindowWindow::switch_cancel_gamepad_input(gp::Buttons buttons)
+{
+	if (switchPad.mode != GamepadMode::Game) return;
+	if (buttons & gp::Skip) switch_pad_set_skip(this->TJSNativeInstance, false);
+	Uint32 mouse = 0;
+	if (buttons & gp::A) mouse |= SDL_BUTTON(SDL_BUTTON_LEFT);
+	if (buttons & gp::B) mouse |= SDL_BUTTON(SDL_BUTTON_RIGHT);
+	if (!mouse) return;
+	auto &deferred = this->deferredPointerButtons;
+	deferred.erase(std::remove_if(deferred.begin(), deferred.end(), [mouse](const SDL_Event &event) {
+		return event.button.which == SwitchPadMouseId && (mouse & SDL_BUTTON(event.button.button));
+	}), deferred.end());
+	if (deferred.empty()) this->deferredPointerDue = 0;
+	// A regular mouse-up also generates a click in the engine. Release the
+	// capture directly when a controller disappears or focus changes.
+	if (switchPad.mouseButtons & mouse)
+	{
+		switchPad.mouseButtons &= ~mouse;
+		if (this->TJSNativeInstance) this->TJSNativeInstance->PostReleaseCaptureEvent();
+	}
+}
+
+static bool switch_is_snap_button(tTJSNI_BaseLayer &layer)
+{
+	// KAG buttons expose a hand cursor, focus, or their ButtonLayer class.
+	// Check class metadata directly so discovery does not dispatch TJS events.
+	auto *owner = layer.GetOwnerNoAddRef();
+	if (!owner) return false;
+	const bool marked = layer.GetCursor() == -21 || // crHandPoint
+		(layer.GetFocusable() && layer.GetJoinFocusChain());
+	bool button = false;
+	for (tjs_uint i = 0; ; ++i)
+	{
+		tTJSVariant value;
+		if (TJS_FAILED(owner->ClassInstanceInfo(TJS_CII_GET, i, &value))) break;
+		const ttstr type = value;
+		if (type == TJS_W("EditLayer") || type == TJS_W("SliderLayer") ||
+			type == TJS_W("ScrollBarLayer"))
+			return false;
+		button = button || type == TJS_W("ButtonLayer") || type == TJS_W("CheckBoxLayer") ||
+			type == TJS_W("RadioButtonLayer");
+	}
+	return marked || button;
+}
+
+bool TVPWindowWindow::switch_update_gamepad_snap(const SDL_Rect &bounds, gp::Stick velocity)
+{
+	auto &snap = switchPad.snap;
+	const float scale = std::min(bounds.w, bounds.h) / 720.0f;
+	if (!snap.Advance(switchPad.intendedCursor, velocity, scale)) return true;
+	if (!SDL_TICKS_PASSED(switchPad.tick, switchPad.snapCheckDue)) return true;
+	switchPad.snapCheckDue = switchPad.tick + 24;
+
+	auto *device = dynamic_cast<tTVPDrawDevice *>(this->TJSNativeInstance->GetDrawDevice());
+	auto *primary = device ? device->GetPrimaryLayer() : nullptr;
+	const bool checkingHeld = snap.held.id != nullptr;
+	const auto cancel = [&] { snap.held = {}; return true; };
+	if (!primary) return cancel();
+	const int width = primary->GetRect().get_width(), height = primary->GetRect().get_height();
+	int left = 0, top = 0, right = width, bottom = height;
+	if (width <= 0 || height <= 0 || !device->TransformFromPrimaryLayerManager(right, bottom))
+		return cancel();
+	this->TranslateDrawAreaToWindow(left, top);
+	this->TranslateDrawAreaToWindow(right, bottom);
+	if (this->hostWindow && this->hostDst.w > 0)
+	{
+		left += this->hostDst.x;
+		right += this->hostDst.x;
+		top += this->hostDst.y;
+		bottom += this->hostDst.y;
+	}
+	int winLeft, winTop, winRight, winBottom;
+	SDL_RenderLogicalToWindow(this->renderer, left, top, &winLeft, &winTop);
+	SDL_RenderLogicalToWindow(this->renderer, right, bottom, &winRight, &winBottom);
+	if (winLeft >= winRight || winTop >= winBottom) return cancel();
+	const float sx = float(winRight - winLeft) / width, sy = float(winBottom - winTop) / height;
+	const auto toWindow = [&](int x, int y) -> gp::Stick {
+		return {winLeft + x * sx, winTop + y * sy};
+	};
+	const float margin = gp::CursorSnap::Margin * scale;
+	const auto tip = switchPad.intendedCursor;
+	gp::SnapTarget best;
+	tTJSNI_BaseLayer *bestLayer = nullptr;
+	SDL_Point bestCenter{};
+	float bestScore = gp::CursorSnap::NoMatch;
+	const auto visit = [&](auto &&descend, tTJSNI_BaseLayer *layer, int x, int y,
+		const tTVPRect &clip) -> void {
+		if (!layer || !layer->IsSeen()) return;
+		const auto &local = layer->GetRect();
+		const tTVPRect rect(x + local.left, y + local.top, x + local.right, y + local.bottom);
+		tTVPRect visible;
+		if (!TVPIntersectRect(&visible, rect, clip)) return;
+		const auto tl = toWindow(visible.left, visible.top);
+		const auto br = toWindow(visible.right, visible.bottom);
+		const gp::SnapArea area{tl.x, tl.y, br.x, br.y};
+		if (area.DistanceSquared(tip) > margin * margin) return;
+		for (tjs_int i = static_cast<tjs_int>(layer->GetCount()); i > 0; )
+			descend(descend, layer->GetChildren(--i), rect.left, rect.top, visible);
+		if (layer == primary || (checkingHeld && layer != snap.held.id)) return;
+		const SDL_Point center{rect.left + rect.get_width() / 2, rect.top + rect.get_height() / 2};
+		if (center.x < visible.left || center.x >= visible.right ||
+			center.y < visible.top || center.y >= visible.bottom) return;
+		// Reject dialogue-sized regions and narrow tracks. The same limit
+		// follows the window scale on LCD, TV and a letterboxed game.
+		const float w = rect.get_width() * sx, h = rect.get_height() * sy;
+		if (w < 4 * scale || h < 4 * scale || w > 320 * scale || h > 112 * scale ||
+			w > 12 * h || h > 8 * w) return;
+		const gp::SnapTarget target{layer, area, toWindow(center.x, center.y)};
+		const float score = checkingHeld ? 0.0f : snap.Score(target, tip, velocity, scale);
+		if (score >= bestScore || !layer->GetNodeEnabled() || !switch_is_snap_button(*layer)) return;
+		best = target;
+		bestCenter = center;
+		bestLayer = layer;
+		bestScore = score;
+	};
+	visit(visit, primary, -primary->GetRect().left, -primary->GetRect().top,
+		tTVPRect(0, 0, width, height));
+	if (!bestLayer) return cancel();
+
+	SDL_Point aim = bestCenter;
+	if (!device->TransformFromPrimaryLayerManager(aim.x, aim.y)) return cancel();
+	this->TranslateDrawAreaToWindow(aim.x, aim.y);
+	if (this->hostWindow && this->hostDst.w > 0)
+	{
+		aim.x += this->hostDst.x;
+		aim.y += this->hostDst.y;
+	}
+	SDL_Point screen;
+	SDL_RenderLogicalToWindow(this->renderer, aim.x, aim.y, &screen.x, &screen.y);
+	if (!SDL_PointInRect(&screen, &bounds)) return cancel();
+	best.center = {float(screen.x), float(screen.y)};
+	if (checkingHeld)
+	{
+		const gp::Stick shift{best.center.x - snap.held.center.x, best.center.y - snap.held.center.y};
+		if (shift.LengthSquared() == 0 && aim.x == switchPad.cursorAim.x && aim.y == switchPad.cursorAim.y)
+		{
+			snap.held = best;
+			return true;
+		}
+		// Follow small hover/layout changes while this button still has the
+		// lock. A large layout change releases it instead of moving the tip.
+		const float maxShift = 24.0f * scale;
+		if (shift.LengthSquared() > maxShift * maxShift) return cancel();
+	}
+
+	// Validate only the winner with Kirikiri's own hit test. Custom masks,
+	// modal blockers and overlays can veto a center that is inside the rect.
+	const unsigned generation = switchPadGeneration;
+	tTJSVariant targetGuard(bestLayer->GetOwnerNoAddRef(), bestLayer->GetOwnerNoAddRef());
+	tTJSNI_BaseLayer *hit = nullptr;
+	try
+	{
+		hit = primary->GetMostFrontChildAt(bestCenter.x, bestCenter.y);
+	}
+	catch (const eTJS &)
+	{
+		// A custom onHitTest can fail at a center it does not support.
+		// Veto the optional snap and let normal pointer movement continue.
+	}
+	if (_currentWindowWindow != this || switchPadGeneration != generation || this->isBeingDeleted)
+		return false;
+	for (; hit && hit != bestLayer; hit = hit->GetParent()) {}
+	if (!hit || !bestLayer->IsSeen() || !bestLayer->GetNodeEnabled())
+	{
+		snap.suppressed = best;
+		return cancel();
+	}
+	const auto near = switchPad.intendedCursor;
+	if (checkingHeld) snap.Follow(best, switchPad.intendedCursor);
+	else snap.Capture(best, switchPad.intendedCursor);
+	switchPad.cursorAim = aim;
+	if (krkrsdl2_perf_enabled())
+		KRKRNS_LOG("[pad-snap%s] near=(%.1f,%.1f) window=(%d,%d) tip=(%d,%d) center=(%d,%d)",
+			checkingHeld ? "-move" : "",
+			near.x, near.y, screen.x, screen.y, aim.x, aim.y, bestCenter.x, bestCenter.y);
+	return true;
+}
+
+SDL_Point TVPWindowWindow::switch_gamepad_cursor_aim(SDL_Point position) const
+{
+	if (!this->renderer) return position;
+	if (position.x == switchPad.cursor.x && position.y == switchPad.cursor.y)
+	{
+		SDL_Point canvas;
+		SDL_RenderGetLogicalSize(this->renderer, &canvas.x, &canvas.y);
+		if (canvas.x == switchPad.cursorCanvas.x && canvas.y == switchPad.cursorCanvas.y)
+			return switchPad.cursorAim;
+	}
+	float x, y;
+	SDL_RenderWindowToLogical(this->renderer, position.x, position.y, &x, &y);
+	return {static_cast<int>(x), static_cast<int>(y)};
+}
+
+bool TVPWindowWindow::switch_move_gamepad_cursor(gp::Stick velocity, float seconds, GamepadCursorMove move)
+{
+	SDL_Rect bounds{};
+	SDL_GetWindowSize(this->window, &bounds.w, &bounds.h);
+	if (bounds.w <= 0 || bounds.h <= 0) return false;
+	SDL_Point canvas{};
+	if (this->renderer)
+	{
+		SDL_RenderGetLogicalSize(this->renderer, &canvas.x, &canvas.y);
+		SDL_Rect logical{0, 0, canvas.x, canvas.y};
+		if (this->hostWindow && this->hostDst.w > 0) logical = this->hostDst;
+		if (logical.w > 0 && logical.h > 0)
+		{
+			int left, top, right, bottom;
+			SDL_RenderLogicalToWindow(this->renderer, logical.x, logical.y, &left, &top);
+			SDL_RenderLogicalToWindow(this->renderer, logical.x + logical.w, logical.y + logical.h, &right, &bottom);
+			SDL_Rect viewport{left, top, right - left, bottom - top};
+			SDL_IntersectRect(&bounds, &viewport, &bounds);
+			if (SDL_RectEmpty(&bounds)) return false;
+		}
+	}
+	SDL_Point mouse;
+	const Uint32 mouseButtons = SDL_GetMouseState(&mouse.x, &mouse.y);
+	const bool unpositioned = switchPad.cursor.x < 0 && mouse.x == 0 && mouse.y == 0;
+	const bool inView = !unpositioned && SDL_GetMouseFocus() == this->window && SDL_PointInRect(&mouse, &bounds);
+	const bool center = move == GamepadCursorMove::Center;
+	const bool rebase = center || !inView || mouse.x != switchPad.cursor.x || mouse.y != switchPad.cursor.y ||
+		canvas.x != switchPad.cursorCanvas.x || canvas.y != switchPad.cursorCanvas.y ||
+		!SDL_RectEquals(&bounds, &switchPad.cursorBounds);
+	if (rebase)
+	{
+		const SDL_Point start = inView && !center
+			? mouse : SDL_Point{bounds.x + bounds.w / 2, bounds.y + bounds.h / 2};
+		switchPad.intendedCursor = {float(start.x), float(start.y)};
+		switchPad.cursorBounds = bounds;
+		switchPad.cursorCanvas = canvas;
+		switchPad.cursor = {-1, -1};
+		switchPad.snap = {};
+		switchPad.snapCheckDue = switchPad.tick;
+	}
+	const bool moving = velocity.LengthSquared() > 0;
+	const float distance = 0.66f * bounds.w * seconds;
+	auto &tip = switchPad.intendedCursor;
+	tip.x = std::clamp(tip.x + velocity.x * distance,
+		float(bounds.x), float(bounds.x + bounds.w - 1));
+	tip.y = std::clamp(tip.y + velocity.y * distance,
+		float(bounds.y), float(bounds.y + bounds.h - 1));
+	const auto oldAim = switchPad.cursorAim;
+	const bool dragging = mouseButtons || switchPad.mouseButtons || (switchPad.buttons & (gp::A | gp::B));
+	if (move != GamepadCursorMove::Seek || dragging)
+	{
+		if (moving) switchPad.snap = {};
+		if (dragging) switchPad.snapCheckDue = switchPad.tick + 24;
+	}
+	else if (this->renderer && (moving || !rebase) && !this->switch_update_gamepad_snap(bounds, velocity))
+		return false;
+
+	const auto &held = switchPad.snap.held;
+	const auto shown = held.id ? held.center : tip;
+	const SDL_Point next{static_cast<int>(std::lround(shown.x)), static_cast<int>(std::lround(shown.y))};
+	if (!held.id) switchPad.cursorAim = this->switch_gamepad_cursor_aim(next);
+	switchPad.cursor = next;
+	const bool moved = !inView || mouse.x != next.x || mouse.y != next.y;
+	if (moved)
+	{
+		// Warp SDL itself so scripts that poll Window.cursorX/Y see the same
+		// position as scripts that receive a mouse motion event.
+		++g_krkrns_prof.gp_push_motion;
+		SDL_WarpMouseInWindow(this->window, switchPad.cursor.x, switchPad.cursor.y);
+	}
+	if (moving)
+	{
+		if (!switchPad.cursorVisible) this->RequestHostPresentation(true);
+		switchPad.cursorVisible = true;
+		switchPad.cursorDeadline = switchPad.tick + 1800;
+	}
+	if (switchPad.cursorVisible && (moved || oldAim.x != switchPad.cursorAim.x ||
+		oldAim.y != switchPad.cursorAim.y)) this->RequestHostPresentation(true);
+	return true;
+}
+
+void TVPWindowWindow::switch_hide_gamepad_cursor()
+{
+	if (switchPad.window != this) return;
+	// A held stick must return to neutral before it can show the cursor again.
+	switchPad.cursorWaitForNeutral = true;
+	switchPad.cursorMoving = false;
+	switchPad.snap = {};
+	switchPad.intendedCursor = {float(switchPad.cursor.x), float(switchPad.cursor.y)};
+	if (!switchPad.cursorVisible) return;
+	switchPad.cursorVisible = false;
+	this->RequestHostPresentation(true);
+}
+
+void TVPWindowWindow::switch_draw_gamepad_cursor()
+{
+	if (switchPad.window != this || !switchPad.cursorVisible) return;
+	SDL_Point mouse;
+	SDL_GetMouseState(&mouse.x, &mouse.y);
+	const SDL_Point aim = this->switch_gamepad_cursor_aim(mouse);
+	int w, h;
+	SDL_RenderGetLogicalSize(this->renderer, &w, &h);
+	const float scale = h > 0 ? std::clamp(h / 1080.0f, 0.55f, 1.6f) : 1.0f;
+	// The exterior's first vertex is the event coordinate, including when
+	// a snapped center falls between two integer window pixels.
+	constexpr SDL_FPoint shape[] = {
+		{0, 0}, {18.5f, 12.6f}, {11.6f, 13.7f}, {15.6f, 20.4f},
+		{10.3f, 23.3f}, {5.7f, 16.4f}, {0.75f, 20.5f},
+		{2.4f, 4.5f}, {13.6f, 11.7f}, {8.6f, 12.6f}, {12.8f, 19.5f},
+		{11.1f, 20.4f}, {6.2f, 13.6f}, {2.8f, 16.5f}
+	};
+	constexpr int triangles[] = {
+		0, 1, 2, 0, 2, 5, 0, 5, 6, 2, 3, 4, 2, 4, 5,
+		7, 8, 9, 7, 9, 12, 7, 12, 13, 9, 10, 11, 9, 11, 12
+	};
+	constexpr SDL_Color ink{39, 37, 50, 255}, paper{249, 246, 239, 255}, fold{182, 168, 200, 255};
+	SDL_Vertex vertices[std::size(shape)]{};
+	for (size_t i = 0; i < std::size(shape); ++i)
+	{
+		vertices[i].position = {aim.x + shape[i].x * scale, aim.y + shape[i].y * scale};
+		vertices[i].color = i < 7 ? ink : (i == 10 || i == 11 ? fold : paper);
+	}
+	SDL_RenderGeometry(this->renderer, nullptr, vertices, std::size(vertices), triangles, std::size(triangles));
+}
+
+void TVPWindowWindow::switch_gamepad_pointer(bool down, Uint8 button)
+{
+	if (!this->switch_move_gamepad_cursor({}, 0, GamepadCursorMove::Direct)) return;
+	const auto aim = switchPad.cursorAim;
+	if (!down && button == SDL_BUTTON_LEFT) this->switch_hide_gamepad_cursor();
+	SDL_Event event{};
+	event.type = down ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+	event.button.windowID = SDL_GetWindowID(this->window);
+	event.button.which = SwitchPadMouseId;
+	event.button.button = button;
+	event.button.state = down ? SDL_PRESSED : SDL_RELEASED;
+	event.button.clicks = 1;
+	event.button.x = aim.x;
+	event.button.y = aim.y;
+	++g_krkrns_prof.gp_push_button;
+	if (!down) krkrsdl2_perf_input();
+	this->window_receive_event_input(event);
+}
+
+void TVPWindowWindow::switch_gamepad_wheel(int direction)
+{
+	const tjs_uint32 shift = TVP_TShiftState_To_uint32(GetShiftState());
+	TVPPostInputEvent(new tTVPOnMouseWheelInputEvent(this->TJSNativeInstance, shift,
+		direction, this->lastMouseX, this->lastMouseY));
+}
+
+void TVPRequestDialogueCursorCenter(tTJSNI_Window *window)
+{
+	if (auto *form = static_cast<TVPWindowWindow *>(window->GetForm()))
+		form->RequestDialogueCursorCenter();
+}
+
+void TVPWindowWindow::switch_process_gamepad_input()
+{
+	extern bool krkrsdl2_game_mode;
+	const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+	const bool ready = focused && !this->isBeingDeleted && this->window && this->hasDrawn &&
+		this->TJSNativeInstance && this->TJSNativeInstance->CanDeliverEvents() &&
+		!SDL_IsScreenKeyboardShown(this->window);
+	GamepadMode mode = GamepadMode::Inactive;
+	if (ready)
+		mode = krkrns_menu_is_active() ? GamepadMode::Menu :
+			(krkrsdl2_game_mode ? GamepadMode::Game : GamepadMode::Launcher);
+	if (switchPad.window != this || switchPad.mode != mode || switchPadNeedsRebase)
+	{
+		if (auto *previous = switchPad.window)
+		{
+			previous->switch_cancel_gamepad_input(~gp::Buttons{0});
+			if (switchPad.cursorVisible) previous->RequestHostPresentation(true);
+		}
+		switchPad = {};
+		switchPad.window = this;
+		switchPad.mode = mode;
+		++switchPadGeneration;
+		switchPadNeedsRebase = false;
+	}
+	if (!ready)
+	{
+		if (!focused) keyboardArrows = mirroredArrows = 0;
+		this->flush_deferred_pointer_buttons();
+		return;
+	}
+
+	// Keep a pending title click paired before moving its pointer into the story.
+	if (mode == GamepadMode::Game && this->dialogueCursorCenterPending && !this->hostWindow && !this->in_mode_ &&
+		this->deferredPointerButtons.empty() && !switchPad.mouseButtons && !(switchPad.buttons & (gp::A | gp::B)) &&
+		this->switch_move_gamepad_cursor({}, 0, GamepadCursorMove::Center))
+	{
+		this->dialogueCursorCenterPending = false;
+		switchPad.cursorWaitForNeutral = true;
+		switchPad.cursorMoving = false;
+		if (krkrsdl2_perf_enabled())
+			KRKRNS_LOG("[pad] dialogue cursor centered (%d,%d)", switchPad.cursorAim.x, switchPad.cursorAim.y);
+	}
+
+	const unsigned generation = switchPadGeneration;
+	const auto ownsInput = [&] {
+		return _currentWindowWindow == this && generation == switchPadGeneration;
+	};
+	const Uint32 now = SDL_GetTicks();
+	const float seconds = switchPad.tick ? std::min(now - switchPad.tick, Uint32{32}) / 1000.0f : 0;
+	switchPad.tick = now;
+	switchPad.arrowPresses = 0;
+
+	std::vector<gp::Edge> edges;
+	const auto state = switchPad.reader.Poll([&](gp::Edge edge) { edges.push_back(edge); });
+	auto previous = switchPad.buttons;
+	for (const auto &edge : edges)
+	{
+		if (edge.disconnected)
+		{
+			auto canceled = previous & ~edge.buttons;
+			if (edge.buttons & gp::Skip) canceled &= ~gp::Skip;
+			this->switch_cancel_gamepad_input(canceled);
+		}
+		previous = edge.buttons;
+	}
+	this->flush_deferred_pointer_buttons();
+	if (!ownsInput()) return;
+	if (mode == GamepadMode::Game)
+	{
+		const auto velocity = gp::PointerVelocity(state.left);
+		const bool moving = velocity.LengthSquared() > 0;
+		const bool settling = !moving && switchPad.cursorMoving;
+		if (settling) switchPad.snapCheckDue = now;
+		const bool checkSnap = switchPad.snap.held.id && SDL_TICKS_PASSED(now, switchPad.snapCheckDue);
+		if (!switchPad.cursorWaitForNeutral &&
+			(moving || (switchPad.cursorVisible && (settling || checkSnap))))
+		{
+			this->switch_move_gamepad_cursor(velocity, seconds, GamepadCursorMove::Seek);
+			if (!ownsInput()) return;
+		}
+		switchPad.cursorMoving = moving;
+		if (!moving)
+		{
+			if (switchPad.cursorVisible && !switchPad.mouseButtons && SDL_TICKS_PASSED(now, switchPad.cursorDeadline))
+			{
+				this->switch_hide_gamepad_cursor();
+			}
+			switchPad.cursorWaitForNeutral = false;
+		}
+	}
+	else
+	{
+		switchPad.stickDirection = gp::StickDirection(state.left, switchPad.stickDirection);
+	}
+
+	const auto sendDirections = [&](gp::Buttons buttons) {
+		for (const auto &direction : gamepadDirections)
+		{
+			if (!ownsInput()) return;
+			if (!(buttons & direction.button) || (keyboardArrows & direction.button)) continue;
+			if (mode == GamepadMode::Menu) switch_menu_pad_key(direction.key);
+			else this->switch_gamepad_key(direction.scancode);
+		}
+	};
+	const auto updateDirections = [&](gp::Buttons buttons) {
+		const auto dpad = buttons & gp::Directions;
+		const auto directions = dpad ? dpad : switchPad.stickDirection;
+		const auto pressed = directions & ~switchPad.directions;
+		switchPad.directions = directions;
+		sendDirections(pressed);
+	};
+	for (const auto &edge : edges)
+	{
+		const auto held = switchPad.buttons;
+		const auto pressed = edge.buttons & ~held;
+		const auto released = held & ~edge.buttons;
+		switchPad.buttons = edge.buttons;
+		switchPad.arrowPresses |= pressed & gp::Directions;
+		updateDirections(edge.buttons);
+		if (!ownsInput()) return;
+		if (mode == GamepadMode::Menu)
+		{
+			if (pressed & (gp::B | gp::Plus)) switch_menu_pad_key(SDLK_ESCAPE);
+			else if (pressed & (gp::A | gp::X | gp::Y)) switch_menu_pad_key(SDLK_RETURN);
+			else if (pressed & (gp::L | gp::R)) switch_menu_pad_key(pressed & gp::L ? SDLK_UP : SDLK_DOWN);
+			if (!ownsInput() || !krkrns_menu_is_active()) return;
+		}
+		else if (mode == GamepadMode::Launcher)
+		{
+			constexpr tjs_uint keys[] = {
+				VK_PAD1, VK_PAD2, VK_PAD3, VK_PAD4, VK_PAD5, VK_PAD6, VK_PAD8, VK_PAD7
+			};
+			for (size_t i = 0; i < std::size(keys); ++i)
+				if (pressed & (gp::A << i)) this->switch_launcher_pad_key(keys[i]);
+		}
+		else
+		{
+			switch_pad_set_skip(this->TJSNativeInstance, (edge.buttons & gp::Skip) != 0);
+			if (pressed & gp::A) this->switch_gamepad_pointer(true, SDL_BUTTON_LEFT);
+			if (pressed & gp::B) this->switch_gamepad_pointer(true, SDL_BUTTON_RIGHT);
+			if (!edge.disconnected)
+			{
+				if (released & gp::A) this->switch_gamepad_pointer(false, SDL_BUTTON_LEFT);
+				if (released & gp::B) this->switch_gamepad_pointer(false, SDL_BUTTON_RIGHT);
+			}
+			if (pressed & gp::L) this->switch_gamepad_wheel(1);
+			if (pressed & gp::R) this->switch_gamepad_wheel(-1);
+			constexpr struct { gp::Buttons buttons; SDL_Scancode key; } keys[] = {
+				{gp::X, SDL_SCANCODE_RETURN}, {gp::Y, SDL_SCANCODE_SPACE},
+				{gp::Plus, SDL_SCANCODE_ESCAPE}, {gp::Minus, SDL_SCANCODE_F5},
+				{gp::QuickLoad, SDL_SCANCODE_F7}
+			};
+			for (const auto &binding : keys)
+			{
+				if (!ownsInput()) return;
+				if ((pressed & binding.buttons) && !(held & binding.buttons))
+					this->switch_gamepad_key(binding.key);
+			}
+		}
+	}
+	if (!ownsInput()) return;
+	updateDirections(state.buttons);
+	if (!ownsInput()) return;
+	if (mode == GamepadMode::Game)
+	{
+		const auto scroll = gp::StickDirection({0, state.right.y}, switchPad.wheelRepeat.direction);
+		if (switchPad.wheelRepeat.Update(scroll, now, true))
+			this->switch_gamepad_wheel(scroll == gp::Up ? 1 : -1);
+	}
+	else
+	{
+		const auto vertical = switchPad.directions & (gp::Up | gp::Down);
+		if (switchPad.navigationRepeat.Update(vertical == (gp::Up | gp::Down) ? 0 : vertical, now))
+			sendDirections(vertical);
+	}
+}
+#endif
+
 void TVPWindowWindow::discard_menu_pointer_buttons(const std::vector<SDL_Event> &events, size_t first)
 {
 	for (size_t i = first; i < events.size(); ++i)
@@ -5485,30 +5949,6 @@ void TVPWindowWindow::discard_menu_pointer_buttons(const std::vector<SDL_Event> 
 		else if (events[i].type == SDL_MOUSEBUTTONUP)
 			krkrns_menu_consumed_pointer_buttons.erase(events[i].button.button);
 	}
-}
-
-bool TVPWindowWindow::consume_menu_arrow_input(const SDL_Event &event)
-{
-	const auto edge = std::make_pair(event.key.keysym.sym, event.type == SDL_KEYDOWN);
-	const bool synthesized = event.key.padding2 == 0xA5;
-	auto &seen = synthesized ? this->menuPadArrowsThisPoll : this->menuRealArrowsThisPoll;
-	const auto &other = synthesized ? this->menuRealArrowsThisPoll : this->menuPadArrowsThisPoll;
-	// Allow a real keyboard's arrows only while the popup owns the input (or
-	// for its matching release). Games retain the existing d-pad dedup policy.
-	const bool active = krkrns_menu_is_active();
-	const bool paired = krkrns_menu_consumed_keys.count(event.key.keysym.sym) != 0;
-	if (!active && !paired && !seen.count(edge) && !other.count(edge))
-	{
-		// An explicit Ctrl+Up-style accelerator is owned by the menu even
-		// while its popup is closed. No match retains the old game policy.
-		return !synthesized && event.type == SDL_KEYDOWN && this->consume_menu_input(event);
-	}
-	if (other.count(edge) || (!active && !paired)) return true;
-	seen.insert(edge);
-	// A host arrow may accompany the pad's synthesized arrow in the same poll.
-	// The first source owns that edge; repeats from the same source still work.
-	this->consume_menu_input(event);
-	return true;
 }
 
 bool TVPWindowWindow::consume_menu_input(const SDL_Event &event)
@@ -5522,13 +5962,6 @@ bool TVPWindowWindow::consume_menu_input(const SDL_Event &event)
 	{
 		case SDL_KEYDOWN:
 		{
-			if (!active && event.key.padding3 == 0xA6)
-			{
-				// A previous face-button event may have closed the menu or
-				// replaced its Window before this queued menu press is read.
-				krkrns_menu_consumed_keys.insert(event.key.keysym.sym);
-				return true;
-			}
 			if (!active && !krkrns_menu_consumed_keys.count(event.key.keysym.sym))
 			{
 				tTJSVariant key(static_cast<tjs_int>(event.key.keysym.sym));
@@ -5549,7 +5982,7 @@ bool TVPWindowWindow::consume_menu_input(const SDL_Event &event)
 		case SDL_KEYUP:
 		{
 			const bool paired = krkrns_menu_consumed_keys.erase(event.key.keysym.sym) != 0;
-			if (!active && !paired && event.key.padding3 != 0xA6) return false;
+			if (!active && !paired) return false;
 			kind = TJS_W("keyUp");
 			value = event.key.keysym.sym;
 			break;
@@ -5692,6 +6125,9 @@ void sdl_process_events()
 	// KRKR-ns: events posted by timer/limiter threads are dispatched here on
 	// the main thread (console SDL is single-threaded for events).
 	krkrsdl2_drain_pending_native_events();
+	SDL_Event event;
+	// SDL pumps the applet and physical keyboard before we sample native pads.
+	const bool hasEvent = SDL_PollEvent(&event) != 0;
 	if (_currentWindowWindow)
 	{
 		// Remember the cursor the game's per-frame logic has already looked at
@@ -5699,16 +6135,13 @@ void sdl_process_events()
 		// held back for that frame go out before this frame's own events.
 		_currentWindowWindow->note_frame_cursor();
 		_currentWindowWindow->begin_menu_input_poll();
-		_currentWindowWindow->flush_deferred_pointer_buttons();
-	}
 #ifdef __SWITCH__
-	if (_currentWindowWindow)
-	{
 		_currentWindowWindow->switch_process_gamepad_input();
-	}
+#else
+		_currentWindowWindow->flush_deferred_pointer_buttons();
 #endif
-	SDL_Event event;
-	while (SDL_PollEvent(&event))
+	}
+	for (bool pending = hasEvent; pending; pending = SDL_PollEvent(&event) != 0)
 	{
 #ifdef __SWITCH__
 		if (event.type == SDL_MOUSEBUTTONUP || event.type == SDL_KEYDOWN || event.type == SDL_FINGERUP)
@@ -5731,49 +6164,20 @@ void sdl_process_events()
 				win->InvalidateFullSurface(event.type == SDL_RENDER_DEVICE_RESET);
 			continue;
 		}
-		ns_gp_process_controller_event(event);
-		// Temporary input trace for the double-move investigation: raw events
-		// as SDL delivered them, before any dispatch.
-		if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP)
-		{
-			KRKRNS_LOG("[keytrace] raw %s sym=%d sc=%d rep=%d",
-				event.type == SDL_KEYDOWN ? "KD" : "KU",
-				(int)event.key.keysym.sym, (int)event.key.keysym.scancode,
-				(int)event.key.repeat);
-		}
-		else if (event.type == SDL_CONTROLLERBUTTONDOWN || event.type == SDL_CONTROLLERBUTTONUP)
-		{
-			KRKRNS_LOG("[keytrace] raw %s btn=%d",
-				event.type == SDL_CONTROLLERBUTTONDOWN ? "CBD" : "CBU",
-				(int)event.cbutton.button);
-		}
-		// One physical input, one delivered event.  The per-frame poll owns the
-		// d-pad (it synthesizes arrows below), and the emulator ALSO feeds the
-		// host keyboard through as a guest HID keyboard, so a single d-pad
-		// press used to arrive as both a REAL arrow key event and the
-		// synthesized one -- KAG navigation moved two rows per press.  Drop
-		// real arrow-key events; synthesized ones (padding2 marker) pass.
-		const bool arrowEvent = (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) &&
-			(event.key.keysym.scancode == SDL_SCANCODE_UP ||
-			 event.key.keysym.scancode == SDL_SCANCODE_DOWN ||
-			 event.key.keysym.scancode == SDL_SCANCODE_LEFT ||
-			 event.key.keysym.scancode == SDL_SCANCODE_RIGHT);
-		if (arrowEvent && _currentWindowWindow &&
-			_currentWindowWindow->consume_menu_arrow_input(event)) continue;
-		if (arrowEvent && event.key.padding2 != 0xA5)
-		{
-			KRKRNS_LOG("[keytrace] real arrow dropped sc=%d %s",
-				(int)event.key.keysym.scancode,
-				event.type == SDL_KEYDOWN ? "KD" : "KU");
-			continue;
-		}
+		if (consume_mirrored_pad_arrow(event)) continue;
+		if (_currentWindowWindow &&
+			(event.type == SDL_FINGERDOWN || event.type == SDL_MOUSEBUTTONDOWN))
+			_currentWindowWindow->switch_hide_gamepad_cursor();
 #endif
 		if (_currentWindowWindow && _currentWindowWindow->consume_menu_input(event))
 			continue;
-		if (event.type == SDL_CONTROLLERDEVICEADDED || event.type == SDL_CONTROLLERDEVICEREMOVED)
+#ifndef __SWITCH__
+		if (event.type == SDL_CONTROLLERDEVICEADDED || event.type == SDL_CONTROLLERDEVICEREMOVED ||
+			event.type == SDL_CONTROLLERDEVICEREMAPPED)
 		{
 			refresh_controllers();
 		}
+#endif
 #if defined(_WIN32) && defined(KRKRSDL2_USE_WIN32_EVENT_QUEUE)
 #else
 		if (event.type == NativeEventQueueImplement::native_event_queue_custom_event_type)
@@ -6307,6 +6711,7 @@ static ttstr krkrsdl2_saved_game_dir;
 extern void krkrsdl2_clear_archive_cache();
 // Implemented in psbfile/PsbFilePlugin.cpp (process-wide PSB resource map).
 extern void krkrsdl2_psb_clear_resources();
+extern void krkrsdl2_psb_stop_preparation();
 
 static void krkrsdl2_get_process_memory(u64 &total, u64 &used)
 {
@@ -7005,6 +7410,8 @@ static void krkrsdl2_init_platform_once()
 	KRKRNS_LOG("[ns] BUILD=REALMEM1(full-memory-guard)");
 #ifdef __SWITCH__
 	krkrsdl2_start_heartbeat();
+	static AppletHookCookie gamepadAppletHook;
+	appletHook(&gamepadAppletHook, switch_gamepad_applet_event, nullptr);
 #endif
 #ifdef __SWITCH__
 	{
@@ -7363,6 +7770,9 @@ void krkrsdl2_cleanup(void)
 	if (::Application) ::Application->StopAsyncImageLoader();
 #endif
 #ifdef __SWITCH__
+#ifdef KRKRSDL2_ENABLE_PSBFILE
+	krkrsdl2_psb_stop_preparation();
+#endif
 	// Stop the detached diagnostic heartbeat before teardown: its log writes
 	// would otherwise race libnx thread/TLS destruction and fault.
 	krkrsdl2_log_shutdown_flush();
@@ -7381,9 +7791,16 @@ void krkrsdl2_cleanup(void)
 
 bool TVPGetKeyMouseAsyncState(tjs_uint keycode, bool getcurrent)
 {
+#ifdef __SWITCH__
+	if (_currentWindowWindow == switchPad.window && switchPad.skipHeld &&
+		(keycode == VK_CONTROL || keycode == VK_LCONTROL)) return true;
+#endif
 	if (keycode >= VK_LBUTTON && keycode <= VK_XBUTTON2 && keycode != VK_CANCEL)
 	{
 		Uint32 state = SDL_GetMouseState(nullptr, nullptr);
+#ifdef __SWITCH__
+		if (_currentWindowWindow == switchPad.window) state |= switchPad.mouseButtons;
+#endif
 		switch (keycode)
 		{
 			case VK_LBUTTON:
@@ -7422,11 +7839,25 @@ bool TVPGetKeyMouseAsyncState(tjs_uint keycode, bool getcurrent)
 bool TVPGetJoyPadAsyncState(tjs_uint keycode, bool getcurrent)
 {
 #ifdef __SWITCH__
-	extern bool krkrsdl2_game_mode;
-	// Hide the raw pad state for the same reason as the native pad events:
-	// polling scripts must not run a second mapping alongside our synthesis.
-	if (krkrsdl2_game_mode) return false;
-#endif
+	// Game sessions receive Windows-compatible input. Exposing PAD keys
+	// there as well would let scripts perform the same action twice.
+	if (switchPad.mode != GamepadMode::Launcher || switchPad.window != _currentWindowWindow) return false;
+	constexpr gp::Buttons padKeys[] = {
+		gp::A, gp::B, gp::X, gp::Y, gp::L, gp::R, gp::Minus, gp::Plus, gp::StickL, gp::StickR
+	};
+	if (keycode >= VK_PAD1 && keycode <= VK_PAD10)
+		return (switchPad.buttons & padKeys[keycode - VK_PAD1]) != 0;
+	switch (keycode)
+	{
+		case VK_PADLEFT: return (switchPad.directions & gp::Left) != 0;
+		case VK_PADUP: return (switchPad.directions & gp::Up) != 0;
+		case VK_PADRIGHT: return (switchPad.directions & gp::Right) != 0;
+		case VK_PADDOWN: return (switchPad.directions & gp::Down) != 0;
+		default: return false;
+	}
+#else
+	const auto button = vk_key_to_sdl_gamecontrollerbutton(keycode);
+	if (button == SDL_CONTROLLER_BUTTON_INVALID) return false;
 	bool is_pressed = false;
 	if (sdl_controllers)
 	{
@@ -7434,11 +7865,12 @@ bool TVPGetJoyPadAsyncState(tjs_uint keycode, bool getcurrent)
 		{
 			if (sdl_controllers[i])
 			{
-				is_pressed = is_pressed || !!SDL_GameControllerGetButton(sdl_controllers[i], (SDL_GameControllerButton)vk_key_to_sdl_gamecontrollerbutton(keycode));
+				is_pressed = is_pressed || !!SDL_GameControllerGetButton(sdl_controllers[i], button);
 			}
 		}
 	}
 	return is_pressed;
+#endif
 }
 
 TTVPWindowForm *TVPCreateAndAddWindow(tTJSNI_Window *w)

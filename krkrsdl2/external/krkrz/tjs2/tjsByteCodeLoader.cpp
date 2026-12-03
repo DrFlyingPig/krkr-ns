@@ -12,9 +12,37 @@
 #include "tjsScriptBlock.h"
 #include "tjsByteCodeLoader.h"
 #include "tjsGlobalStringMap.h"
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+#include <cstring>
+#include <switch.h>
+#include "proof_registry.h"
+#include "KrkrNSPerf.h"
+#endif
 
 namespace TJS
 {
+
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+static bool IsSenrenSavePointScript(const tjs_char *name, const tjs_uint8 *source, size_t size)
+{
+	if (!name) return false;
+	const tjs_char *basename = name;
+	for (const tjs_char *p = name; *p; ++p)
+		if (*p == TJS_W('/') || *p == TJS_W('\\') || *p == TJS_W('>')) basename = p + 1;
+	if ((TJS_strcmp(basename, TJS_W("KAGEnvPlayer.tjs")) != 0 &&
+		TJS_strcmp(basename, TJS_W("kagenvplayer.tjs")) != 0) ||
+		(!::krkr_exact_proof::SavePointIndexEnabled() &&
+		 !::krkr_exact_proof::SavePointMultiSlotEnabled() && !krkrsdl2_perf_enabled())) return false;
+	// Both installed copies of Senren Banka's KAGEnvPlayer.tjs have this digest.
+	constexpr tjs_uint8 known[] = {
+		0x16, 0x28, 0x49, 0x8f, 0xcc, 0x72, 0xd6, 0x99, 0x12, 0xff, 0x0d, 0xf2, 0xe5, 0xa2, 0x60, 0x99,
+		0x80, 0x73, 0x65, 0x9a, 0x94, 0xb4, 0x44, 0xb0, 0xf6, 0x3e, 0x24, 0x6e, 0x6f, 0x57, 0xf7, 0xed,
+	};
+	tjs_uint8 digest[sizeof(known)];
+	sha256CalculateHash(digest, source, size);
+	return std::memcmp(digest, known, sizeof(known)) == 0;
+}
+#endif
 
 bool tTJSByteCodeLoader::IsTJS2ByteCode( const tjs_uint8* buff )
 {
@@ -58,7 +86,11 @@ tTJSScriptBlock* tTJSByteCodeLoader::ReadByteCode( tTJS* owner, const tjs_char* 
 	int objsize = read4byte( &(databuff[offset]) );
 	offset+=4;
 	tTJSScriptBlock* block = new tTJSScriptBlock(owner, name, 0 );
-	ReadObjects( block, databuff, offset, objsize );
+	bool senrenSavePoint = false;
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+	senrenSavePoint = IsSenrenSavePointScript(name, buf, ReadSize);
+#endif
+	ReadObjects( block, databuff, offset, objsize, senrenSavePoint );
 	return block;
 }
 
@@ -145,7 +177,7 @@ void tTJSByteCodeLoader::ReadDataArea( const tjs_uint8* buff, int offset, size_t
 	}
 }
 
-void tTJSByteCodeLoader::ReadObjects( tTJSScriptBlock* block, const tjs_uint8* buff, int offset, int size ) {
+void tTJSByteCodeLoader::ReadObjects( tTJSScriptBlock* block, const tjs_uint8* buff, int offset, int size, [[maybe_unused]] bool senrenSavePoint ) {
 	int toplevel = read4byte( &(buff[offset]) );
 	offset += 4;
 	int objcount = read4byte( &(buff[offset]) );
@@ -305,6 +337,16 @@ void tTJSByteCodeLoader::ReadObjects( tTJSScriptBlock* block, const tjs_uint8* b
 		tTJSInterCodeContext* obj = new tTJSInterCodeContext( block, StringArray[name].c_str(), (tTJSContextType)contextType,
 			code, codeSize, vdata, datacount, maxVariableCount, variableReserveCount, maxFrameCount, funcDeclArgCount, funcDeclUnnamedArgArrayBase,
 			funcDeclCollapseBase, true, srcPos, srcPosArraySize, scgetterps );
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+		if (senrenSavePoint)
+		{
+			// Bind the exact getLine context, including function and script identity.
+			if (o == 11 && codeSize == 46) obj->MarkSenrenSavePointRole(true);
+			if (o == 31 && codeSize == 273 && code[147] == VM_JNF) obj->MarkSenrenSavePointRole(false);
+			if (o == 129 && codeSize == 794 && code[331] == VM_CALLD && code[335] == 1)
+				obj->MarkSenrenSavePointPlay();
+		}
+#endif
 		objs[o] = obj;
 	}
 	tTJSVariant val;

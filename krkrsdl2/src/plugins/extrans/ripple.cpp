@@ -1196,7 +1196,7 @@ static void TVPRippleTransform_b_d_e(const tjs_uint16* displacemap,
 //---------------------------------------------------------------------------
 // tTVPRippleTransHandler
 //---------------------------------------------------------------------------
-class tTVPRippleTransHandler : public iTVPDivisibleTransHandler
+class tTVPRippleTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
     //	'波紋' トランジションハンドラクラスの実装
 

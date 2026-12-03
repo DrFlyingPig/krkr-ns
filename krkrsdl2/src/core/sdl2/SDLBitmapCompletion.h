@@ -25,6 +25,7 @@ public:
 	tTVPRect update_rect;
 	TVPSDLBitmapCompletion();
 	~TVPSDLBitmapCompletion();
+	void AddUpdateRect(const tTVPRect& rect);
 	void BeginCompletion();
 	bool SyncSurface();
 	void UseCPUSurface();

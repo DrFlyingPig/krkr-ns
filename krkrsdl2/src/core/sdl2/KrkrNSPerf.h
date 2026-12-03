@@ -28,6 +28,9 @@ enum class KrkrNSPerfOp : unsigned
     GraphicCacheStore,
     GraphicMetaDict,
     GpuCanvasUploadFlip,
+    GpuCanvasUploadRegion,
+    EmoteFileLoad, EmoteBuildTree, EmoteScriptRoot, EmoteDecodeIcon,
+    FontMeasure, FontApply, FontFaceCreate, FontGlyphCacheMiss,
     Count
 };
 

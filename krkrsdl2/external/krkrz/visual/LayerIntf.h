@@ -942,6 +942,7 @@ private:
 		const tTJSNI_BaseLayer **failedLayer = NULL, bool underStraightGroup = false,
 		tjs_uint *transitions = NULL);
 	bool BuildDirectGPUScene(std::vector<krkrns::SceneGroup> &groups,
+		std::vector<tTVPBaseBitmap> &transitionFrames,
 		std::size_t target, tjs_int x, tjs_int y, const tTVPRect &r,
 		bool visiblecheck, const char *&reason,
 		const tTJSNI_BaseLayer **failedLayer = NULL);
@@ -964,6 +965,7 @@ private:
 	void CompleteForWindow(tTVPDrawable *drawable);
 public:
 private:
+	tTVPBaseBitmap *GetCompleteMainImage();
 	tTVPBaseBitmap * Complete(const tTVPRect & rect);
 	tTVPBaseBitmap * Complete(); // complete entire area of the layer
 

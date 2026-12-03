@@ -13,6 +13,7 @@
 #include "MsgIntf.h"
 #ifdef __SWITCH__
 #include "KrkrNSLog.h"
+#include <algorithm>
 #else
 #include <cstdio>
 #endif
@@ -95,9 +96,14 @@ void tTVPSoundPlayer::CreateStream( iTVPAudioDevice* device, tTVPWaveFormat& for
 }
 //---------------------------------------------------------------------------
 tjs_int64 tTVPSoundPlayer::GetCurrentPlayingPosition() {
+	tTJSCriticalSectionHolder holder(Owner->GetBufferCS());
+#ifdef __SWITCH__
+	// The FAudio cursor is already relative to this playback. The engine's
+	// first sample can still refer to a block with a deferred completion.
+	return Stream ? static_cast<tjs_int64>(Stream->GetSamplesPlayed()) : -1;
+#else
 	tjs_int64 result = -1;
 	if( Stream ) {
-		tTJSCriticalSectionHolder holder(Owner->GetBufferCS());
 		tjs_uint64 pos = Stream->GetSamplesPlayed();
 		if( Samples.size() > 0 ) {
 			auto itr = Samples.begin();
@@ -108,13 +114,28 @@ tjs_int64 tTVPSoundPlayer::GetCurrentPlayingPosition() {
 		}
 	}
 	return result;
+#endif
 }
 //---------------------------------------------------------------------------
 tjs_uint64 tTVPSoundPlayer::GetSamplePosition() {
+	tTJSCriticalSectionHolder holder(Owner->GetBufferCS());
 	tjs_uint64 result = 0;
 	if( Stream ) {
-		tTJSCriticalSectionHolder holder(Owner->GetBufferCS());
 		tjs_uint64 pos = Stream->GetSamplesPlayed();
+#ifdef __SWITCH__
+		// Use the block covering the native cursor even if the completed
+		// block is still waiting to be recycled by the decoding thread.
+		for (auto it = Samples.rbegin(); it != Samples.rend(); ++it) {
+			const auto *sample = *it;
+			const auto frames = sample->GetInSamples();
+			if (frames == 0) continue;
+			const auto start = static_cast<tjs_uint64>(sample->GetDecodePosition());
+			if (pos >= start) {
+				const auto offset = std::min<tjs_uint64>(pos - start, frames);
+				return sample->GetSegmentQueue().FilteredPositionToDecodePosition(offset);
+			}
+		}
+#else
 		if( Samples.size() > 0 ) {
 			auto itr = Samples.begin();
 			tTVPSoundSamplesBuffer* sample = *itr;
@@ -122,6 +143,7 @@ tjs_uint64 tTVPSoundPlayer::GetSamplePosition() {
 			tjs_int offset = (tjs_int)( pos % count );
 			result = sample->GetSegmentQueue().FilteredPositionToDecodePosition( offset );
 		}
+#endif
 	}
 	return result;
 }
@@ -180,10 +202,8 @@ tjs_int tTVPSoundPlayer::GetVisBuffer(tjs_int16 *dest, tjs_int numsamples, tjs_i
 }
 //---------------------------------------------------------------------------
 void tTVPSoundPlayer::Start() {
-	if(!Paused) {
-		Stream->StartStream();
-		Playing = true;
-	}
+	if (!Paused) Stream->StartStream();
+	Playing = true;
 }
 //---------------------------------------------------------------------------
 void tTVPSoundPlayer::Stop() {
@@ -241,19 +261,21 @@ void tTVPSoundPlayer::SetPsused( bool paused ) {
 	Playing = Paused;
 }
 //---------------------------------------------------------------------------
+#ifdef __SWITCH__
+bool tTVPSoundPlayer::SetPaused(bool paused) {
+	tTJSCriticalSectionHolder holder(Owner->GetBufferCS());
+	if (Paused == paused) return false;
+	if (Playing && (!Stream || !Stream->SetStreamPaused(paused))) return false;
+	Paused = paused;
+	return true;
+}
+//---------------------------------------------------------------------------
+#endif
 bool tTVPSoundPlayer::Update() {
-	bool continued = true;
-	if( Paused ) {
-		if( Playing ) {
-			Stream->StopStream();
-			Playing = false;
-		}
-		return false;
-	} else {
-		if( !Playing ) {
-			Stream->StartStream();
-			Playing = true;
-		}
+	if (Paused) return true;
+	if (!Playing) {
+		Stream->StartStream();
+		Playing = true;
 	}
 	if( PlayStopPos != -1 ) {
 		tjs_uint64 samplesPlayed = Stream->GetSamplesPlayed();
@@ -274,9 +296,9 @@ bool tTVPSoundPlayer::Update() {
 #endif
 			Stream->StopStream();
 			Playing = false;
-			continued = false;
+			return false;
 		}
 	}
-	return continued;
+	return true;
 }
 //---------------------------------------------------------------------------

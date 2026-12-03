@@ -86,8 +86,8 @@ inline bool BuildPlan(const std::uint8_t* flags, std::size_t flagsBytes,
             }
             plan.rects.push_back({x, y, width, height});
             plan.readCalls += calls;
-            plan.tilesRead += (std::size_t(width) / TileSize) *
-                              (std::size_t(height) / TileSize);
+            plan.tilesRead += ((std::size_t(width) + TileSize - 1) / TileSize) *
+                              ((std::size_t(height) + TileSize - 1) / TileSize);
             bandFirstRow = bandLastRow = -1;
             bandX0 = columns; bandX1 = 0;
             return true;
@@ -140,8 +140,8 @@ inline bool BuildPlan(const std::uint8_t* flags, std::size_t flagsBytes,
                 plan.rects.push_back({x, y, width,
                                       std::min(targetHeight, maxY * TileSize) - y});
                 plan.readCalls = callsForWidth(width);
-                plan.tilesRead = (std::size_t(width) / TileSize) *
-                                 ((std::size_t(plan.rects.back().h)) / TileSize);
+                plan.tilesRead = ((std::size_t(width) + TileSize - 1) / TileSize) *
+                                 ((std::size_t(plan.rects.back().h) + TileSize - 1) / TileSize);
             }
             else
             {
@@ -238,4 +238,5 @@ inline bool BuildPlan(const std::uint8_t* flags, std::size_t flagsBytes,
         return false;
     }
 }
+
 } // namespace krkrns_emote_readback

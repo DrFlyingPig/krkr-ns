@@ -56,11 +56,22 @@ function bootMark(label) {
 // after explicit launch or opening the advanced entry picker.
 var launcherWindow = new Window(0, 0, 0, 0);
 launcherWindow.caption = "KRKR-ns · 游戏库";
-launcherWindow.setInnerSize(1280, 720);
+var UI_WIDTH = 1280, UI_HEIGHT = 720;
+var memoryOk = true;
+try { memoryOk = Storages.canLaunchGame(); } catch (e) {}
+// Read the output size before declaring the canvas size. The layout uses
+// 1280x720 coordinates, with glyphs and layers rasterized at output scale.
+var outputWidth = launcherWindow.width, outputHeight = launcherWindow.height;
+var uiScale = memoryOk && outputWidth >= 1920 && outputHeight >= 1080 ? 1.5 : 1;
+function pixels(value) { return Math.round(value * uiScale); }
+var canvasWidth = pixels(UI_WIDTH), canvasHeight = pixels(UI_HEIGHT);
+launcherWindow.setInnerSize(canvasWidth, canvasHeight);
 var launcherLayer = new Layer(launcherWindow, null);
 launcherWindow.add(launcherLayer);
-launcherLayer.setSize(1280, 720);
+launcherLayer.setSize(canvasWidth, canvasHeight);
 launcherLayer.type = ltOpaque;
+Debug.message("[launcher] canvas=" + canvasWidth + "x" + canvasHeight +
+    " output=" + outputWidth + "x" + outputHeight);
 bootMark("window");
 var launcherFontFaces = Font.addFont("notosanssc.ttf");
 if (launcherFontFaces.count == 0) throw "Unable to load the bundled launcher font";
@@ -68,52 +79,70 @@ Font.defaultFaceName = launcherFontFaces[0];
 launcherLayer.font.face = launcherFontFaces[0];
 bootMark("font");
 
-var C_BG = 0xF6F5F1, C_CARD = 0xFEFDFB, C_FG = 0x302D3C;
-var C_MUTED = 0x918B99, C_LINE = 0xE5E1E9;
-var C_ACCENT = 0xD9D2F3, C_INK = 0x655185, C_WARN = 0xAD7659;
+var C_BG = 0xF7F4EE, C_CARD = 0xFFFEFB, C_FG = 0x283047;
+var C_MUTED = 0x56647D, C_LINE = 0xDADCE9, C_ROW = 0xF2F3FA;
+var C_ACCENT = 0xEAE5FC, C_INK = 0x5946B9, C_PRIMARY_TEXT = 0xFFFFFF;
+var C_WARN = 0xA34535;
+var LIBRARY_PANEL = %[x:32, y:96, w:384, h:552];
+var GAME_ROW = %[x:44, y:156, w:352, h:62, step:72];
+var GAME_PANEL = %[x:436, y:96, w:812, h:552];
+var PREVIEW_PANEL = %[x:436, y:96, w:812, h:457];
+var DETAIL_PANEL = %[x:448, y:553, w:788, h:91];
+var PREV_PAGE = %[x:151, y:601, w:38, h:34];
+var PAGE_INDICATOR = %[x:189, y:601, w:70, h:34];
+var NEXT_PAGE = %[x:259, y:601, w:38, h:34];
+var LAUNCH_BUTTON = %[x:1048, y:573, w:176, h:54];
+var ENTRY_BUTTON = %[x:460, y:606, w:118, h:34];
+var ART_BUTTON = %[x:586, y:606, w:134, h:34];
+var EMPTY_REFRESH = %[x:1026, y:573, w:198, h:54];
+var REFRESH_BUTTON = %[x:1022, y:677, w:106, h:32];
+var EXIT_BUTTON = %[x:1140, y:677, w:108, h:32];
+var CONTROLS_BUTTON = %[x:864, y:677, w:146, h:32];
 var GAME_DIR_STORAGE = "sdmc:/switch/KRKR-ns/Game/";
 var ALIAS_STORAGE = "sdmc:/switch/KRKR-ns/Names.tjs";
 var ENTRY_PREFERENCE = ["启动游戏.xp3", "运行游戏.xp3", "data.xp3", "play.xp3", "main.xp3", "startup.xp3"];
 var TONES = [
-    %[bg:0xE9E3F2, a:0xD6C6E5, b:0xF6EEDC, ink:0x77638A],
-    %[bg:0xE3EBDF, a:0xBDCFB8, b:0xF7E5CF, ink:0x61765F],
-    %[bg:0xF2E3D9, a:0xDDBCA9, b:0xF4ECCA, ink:0x967560],
-    %[bg:0xDFEAF0, a:0xBACEDB, b:0xF2DDD4, ink:0x607D92],
-    %[bg:0xF1ECD7, a:0xD8CB9D, b:0xE1DCEB, ink:0x918253]
+    %[bg:0xE5E1FC, ink:0x503D91, paper:0xF5F1FF, ribbon:0xD8B6FF],
+    %[bg:0xDDECE1, ink:0x2E5E4C, paper:0xF1FAEE, ribbon:0xB3D9C9],
+    %[bg:0xF8E2D6, ink:0x82433B, paper:0xFFF4EF, ribbon:0xF4B9A8],
+    %[bg:0xDFE9FA, ink:0x354F84, paper:0xF1F7FF, ribbon:0xB9CDF8],
+    %[bg:0xF6E9CD, ink:0x72501F, paper:0xFFF7E3, ribbon:0xEEC995]
 ];
-var INITIAL_POS = [[489,235,0x8B7EAB], [478,233,0x7F9587], [487,235,0xB48B79], [476,232,0x8B82AD], [489,235,0x7C9A8D]];
 var games = new Array(), gameAliases = %[];
 // Native preferences are read once. Library refresh and selection reuse this
 // metadata; original game images are inspected only in the explicit picker.
 var artworkChoices = Storages.getGameArtworkChoices();
-var artworkScratch = null, uiArtworkLoads = 0;
+var artworkScratch = null, previewBackdrop = null, uiArtworkLoads = 0;
 var selectedFolder = -1, selectedFile = -1, listTop = 0, dialogTop = 0;
-var VISIBLE_ROWS = 6, DIALOG_ROWS = 5;
-var memoryOk = true, mode = "home", statusText = "";
+var VISIBLE_ROWS = 6, GAMES_PER_PAGE = 10, DIALOG_ROWS = 5;
+var RAIL_VIEW = %[x:GAME_ROW.x, y:GAME_ROW.y, w:GAME_ROW.w, h:VISIBLE_ROWS * GAME_ROW.step];
+var railPageStart = 0, railOffset = 0, railTarget = 0, railFrom = 0, railStarted = 0, railHandler = null;
+var RAIL_SCROLL_MS = 160;
+var mode = "home", statusText = "";
 var launching = false, launchArmed = false, launchPasses = 0;
 var launchArmedTick = 0, launchHandler = null;
-var uiHandler = null, uiBegan = 0, uiNextTick = 0, uiFromY = 0, uiToY = 0;
-var UI_MOTION_MS = 160, UI_FRAME_MS = 16;
-var uiLetterX = 784;
-var uiMotionLayer = null, uiMotionX = 784;
 var widthCache = %[], fitCache = %[], textBuckets = %[], textStyles = new Array();
 var paintLayer = launcherLayer;
 function isVoid(value) { return typeof value == "void" || typeof value == "undefined"; }
 function nowMs() { return System.getTickCount(); }
 function paintTo(layer) { flushText(); paintLayer = layer; }
-function rect(x, y, w, h, color) {
+function fillPixels(x, y, w, h, color) {
     if (w > 0 && h > 0) paintLayer.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h), color | 0xff000000);
+}
+function rect(x, y, w, h, color) {
+    fillPixels(x * uiScale, y * uiScale, w * uiScale, h * uiScale, color);
 }
 function clearLayer(layer) { layer.fillRect(0, 0, layer.width, layer.height, 0); }
 function roundRect(x, y, w, h, r, color) {
-    rect(x + r, y, w - r * 2, h, color);
-    rect(x, y + r, r, h - r * 2, color);
-    rect(x + w - r, y + r, r, h - r * 2, color);
+    x = pixels(x); y = pixels(y); w = pixels(w); h = pixels(h); r = pixels(r);
+    fillPixels(x + r, y, w - r * 2, h, color);
+    fillPixels(x, y + r, r, h - r * 2, color);
+    fillPixels(x + w - r, y + r, r, h - r * 2, color);
     for (var row = 0; row < r; row++) {
         var d = r - row - 0.5;
         var inset = r - Math.sqrt(r * r - d * d);
-        rect(x + inset, y + row, w - inset * 2, 1, color);
-        rect(x + inset, y + h - row - 1, w - inset * 2, 1, color);
+        fillPixels(x + inset, y + row, w - inset * 2, 1, color);
+        fillPixels(x + inset, y + h - row - 1, w - inset * 2, 1, color);
     }
 }
 function circle(x, y, radius, color) {
@@ -131,9 +160,11 @@ function spark(x, y, size, color) {
     rect(x - size, y - 1, size * 2, 3, color);
 }
 function text(x, baseline, label, size, color, bold) {
-    var key = size + "|" + (bold ? 1 : 0);
+    var height = pixels(size);
+    var key = height + "|" + (bold ? 1 : 0);
     if (isVoid(textBuckets[key])) { textBuckets[key] = new Array(); textStyles.add(key); }
-    textBuckets[key].add(%[x:x, y:baseline - ((size * 880) \ 1000), label:label, size:size, color:color, bold:bold]);
+    textBuckets[key].add(%[x:pixels(x), y:pixels(baseline) - ((height * 880) \ 1000),
+        label:label, size:height, color:color, bold:bold]);
 }
 function flushText() {
     for (var s = 0; s < textStyles.count; s++) {
@@ -152,9 +183,10 @@ function flushText() {
 function widthOf(label, size, bold) {
     var key = size + "|" + (bold ? 1 : 0) + "|" + label;
     if (!isVoid(widthCache[key])) return widthCache[key];
-    if (paintLayer.font.height != size) paintLayer.font.height = size;
+    var height = pixels(size);
+    if (paintLayer.font.height != height) paintLayer.font.height = height;
     if (paintLayer.font.bold != bold) paintLayer.font.bold = bold;
-    var width = paintLayer.font.getTextWidth(label);
+    var width = paintLayer.font.getTextWidth(label) / uiScale;
     widthCache[key] = width;
     return width;
 }
@@ -176,25 +208,19 @@ function centered(x, baseline, label, size, color, bold) {
     text(x - widthOf(label, size, bold) / 2, baseline, label, size, color, bold);
 }
 function childLayer(x, y, width, height) {
-    var layer = new Layer(launcherWindow, launcherLayer);
-    layer.setSize(width, height);
-    layer.setPos(x, y);
-    layer.type = ltAlpha;
-    layer.font.face = launcherFontFaces[0];
-    layer.visible = false;
-    return layer;
+    return childOf(launcherLayer, x, y, width, height);
 }
 function childOf(parent, x, y, width, height) {
     var layer = new Layer(launcherWindow, parent);
-    layer.setSize(width, height);
-    layer.setPos(x, y);
+    layer.setSize(pixels(width), pixels(height));
+    layer.setPos(pixels(x), pixels(y));
     layer.type = ltAlpha;
     layer.font.face = launcherFontFaces[0];
     layer.visible = false;
     return layer;
 }
 
-// Bundled logo and artwork are loaded once, without probing game folders.
+// The logo and the selected game's cover surface are reused across redraws.
 // Wrapped in a function: the surfaces are released right before a game starts
 // (the console needs the headroom -- a real console failed to start the
 // game's first sound decode thread with only ~15MB free) and rebuilt here if
@@ -202,81 +228,77 @@ function childOf(parent, x, y, width, height) {
 // launcher is rebuilt from scratch on return, so nothing here needs to
 // survive it.
 var logoLayer = null;
-var heroLayers = new Array();
+var featurePanel = null, featureStamp = "";
+var launcherGlyphs = null;
+var CONTROL_GLYPHS = %[
+    up:%[index:0, text:"↑"], down:%[index:1, text:"↓"],
+    previous:%[index:2, text:"‹"], next:%[index:3, text:"›"],
+    close:%[index:4, text:"×"], picture:%[index:5, text:"▧"]
+];
 function buildLauncherArt() {
-if (logoLayer == null) {
-    logoLayer = childLayer(24, 21, 56, 56);
-    try { logoLayer.loadImages("launcher/logo-artwork.png"); logoLayer.visible = true; }
-    catch (e) { Debug.message("[launcher] bundled logo unavailable: " + e.message); }
-}
-// Cached native shapes, made once at boot, never loaded from game folders.
-heroLayers = new Array();
-for (var toneIndex = 0; toneIndex < TONES.count; toneIndex++) {
-    var art = childLayer(388, 132, 860, 358);
-    paintTo(art);
-    clearLayer(art);
-    var tone = TONES[toneIndex];
-    var embeddedArtReady = false;
-    try {
-        // These are bundled launcher resources in RomFS, loaded once at boot.
-        // Selection only changes the visibility of these cached layers.
-        art.loadImages("launcher/hero-" + toneIndex + ".png");
-        embeddedArtReady = true;
-    } catch (e) {
-        Debug.message("[launcher] bundled art unavailable, using native shapes");
+    if (logoLayer == null) {
+        logoLayer = childLayer(32, 16, 56, 56);
+        logoLayer.visible = loadUIThumbnail(logoLayer, "launcher/logo-artwork.png", 56, 56, 0);
     }
-    if (!embeddedArtReady) {
-    roundRect(0, 0, 860, 358, 30, tone.bg);
-    circle(625, 185, 142, tone.a);
-    circle(700, 224, 94, tone.b);
-    roundRect(546, 73, 136, 190, 16, C_CARD);
-    roundRect(558, 73, 124, 190, 16, tone.b);
-    rect(564, 99, 92, 2, tone.a);
-    rect(564, 105, 62, 2, tone.a);
-    roundRect(527, 255, 184, 12, 6, tone.ink);
-    circle(746, 99, 21, C_CARD);
-    spark(746, 99, 16, tone.ink);
-    spark(505, 292, 12, tone.ink);
-    spark(791, 266, 10, tone.ink);
+    if (featurePanel == null) {
+        var box = PREVIEW_PANEL;
+        featurePanel = childLayer(box.x, box.y, box.w, box.h);
+        featureStamp = "";
     }
-    text(25, 34, "已选择", 12, tone.ink, false);
-    flushText();
-    heroLayers.add(art);
+    if (launcherGlyphs == null) {
+        try {
+            var atlas = new Bitmap();
+            atlas.load("launcher/control-glyphs.png");
+            if (atlas.width != 180 || atlas.height != 50) throw new Exception("invalid control glyph atlas size");
+            launcherGlyphs = atlas;
+        } catch (e) { Debug.message("[launcher] control glyphs unavailable: " + e.message); }
+    }
+    overlayLayer.bringToFront();
 }
-}
-buildLauncherArt();
 // Release every launcher surface that has a lazy rebuild path.  Called right
 // before the game's own boot, which is where the memory is needed.
 function releaseLauncherArt() {
+    resetUICache();
+    previewBackdrop = null;
+    launcherGlyphs = null;
     if (logoLayer != null) { invalidate logoLayer; logoLayer = null; }
-    for (var i = 0; i < heroLayers.count; i++) invalidate heroLayers[i];
-    heroLayers = new Array();
-    if (games != null) {
-        for (var k = 0; k < games.count; k++) {
-            var entry = games[k];
-            if (entry.previewLayer != null) { invalidate entry.previewLayer; entry.previewLayer = null; }
-            if (entry.avatarLayer != null) { invalidate entry.avatarLayer; entry.avatarLayer = null; }
-            entry.previewStamp = "";
-            entry.avatarStamp = "";
-        }
-    }
+    if (featurePanel != null) { invalidate featurePanel; featurePanel = null; }
 }
-// Plain list rows live in their own container below the selection layer, so a
-// page change only repaints the rows that changed instead of re-rasterizing
-// every title on the page.
-var listLayer = childOf(launcherLayer, 32, 130, 340, 500);
+// The list clips its children as cached rows move through the viewport.
+var listLayer = childOf(launcherLayer, RAIL_VIEW.x, RAIL_VIEW.y, RAIL_VIEW.w, RAIL_VIEW.h);
 listLayer.visible = true;
-var selectionLayer = childLayer(32, 144, 320, 66);
-var letterLayer = childLayer(784, 231, 190, 164);
-var detailLayer = childLayer(388, 510, 860, 144);
+var selectionLayer = childOf(listLayer, 0, 0, GAME_ROW.w, GAME_ROW.h);
+var detailLayer = childLayer(DETAIL_PANEL.x, DETAIL_PANEL.y, DETAIL_PANEL.w, DETAIL_PANEL.h);
+var pageIndicator = childLayer(PAGE_INDICATOR.x, PAGE_INDICATOR.y, PAGE_INDICATOR.w, PAGE_INDICATOR.h);
+var railTrack = childLayer(402, GAME_ROW.y, 4, RAIL_VIEW.h);
+var railThumb = childLayer(402, GAME_ROW.y, 4, 24);
+var pageIndicatorStamp = "", railThumbHeight = 0;
 var overlayLayer = childLayer(0, 0, 1280, 720);
+var homeControls = [
+    %[box:LAUNCH_BUTTON, label:"开始游戏", icon:"A", action:"launch", primary:true, flat:true],
+    %[box:ENTRY_BUTTON, label:"启动选项", icon:"X", action:"entry", primary:false, flat:true],
+    %[box:ART_BUTTON, label:"封面与头像", icon:"picture", action:"artwork", primary:false, flat:true],
+    %[box:PREV_PAGE, label:"", icon:"previous", action:"prev", primary:false],
+    %[box:NEXT_PAGE, label:"", icon:"next", action:"next", primary:false],
+    %[box:CONTROLS_BUTTON, label:"手柄操作", icon:"menu", action:"controls", primary:false],
+    %[box:REFRESH_BUTTON, label:"刷新", icon:"Y", action:"rescan", primary:false],
+    %[box:EXIT_BUTTON, label:"退出", icon:"B", action:"exit", primary:false],
+    %[box:EMPTY_REFRESH, label:"刷新游戏库", icon:"Y", action:"emptyRefresh", primary:true, flat:true]
+];
+var hoverControl = null, pressedControl = null, pressKey = -1, pressStarted = 0;
+var pressHandler = null;
+var railPointer = false, railDragging = false, railStartY = 0, railStartOffset = 0;
+for (var i = 0; i < homeControls.count; i++) {
+    var control = homeControls[i], box = control.box;
+    control.layer = childLayer(box.x, box.y, box.w, box.h);
+    control.stamp = "";
+}
 // Eight rendered selections plus optional preview images have a fixed bound.
 // Default items do not allocate an extra preview or avatar surface. Cache hits
 // change layer visibility/position only, so neither fonts nor game files are
 // consulted while moving through an already displayed library page.
 var UI_CACHE_LIMIT = 8, uiLayerCache = new Array(), uiActiveEntry = null;
 var uiCacheClock = 0, uiCachePaints = 0, uiCacheEvictions = 0, uiCacheGeneration = 0;
-var activeHeroTone = -1;
 var artworkGrid = new Array(), artworkGridKeys = ["", "", "", "", "", ""];
 var artworkGridReady = [false, false, false, false, false, false];
 var artworkFolder = "", artworkRole = "preview", artworkSourceMode = "game";
@@ -286,16 +308,16 @@ var artworkStage = "idle", artworkMessage = "", artworkWarnings = false, artwork
 var artworkHandler = null, artworkPasses = 0, artworkArmedTick = 0, artworkCursor = 0, artworkSerial = 0;
 var artworkApplyRole = "preview", artworkApplySource = "";
 var artworkReturnMode = "home";
-paintTo(launcherLayer);
-bootMark("art");
-
 function displayNameFor(folder) {
     var alias = gameAliases[folder];
     if (!isVoid(alias) && alias != "") return alias;
     var name = folder;
-    var prefix = "【KRKR】";
-    if (name.toUpperCase().startsWith(prefix)) name = name.substr(prefix.length);
-    if (name.toUpperCase().startsWith("KRKR_")) name = name.substr(5);
+    var prefixes = ["【KRKR】", "【KR】", "【PC+KR】", "KRKR_"];
+    for (var i = 0; i < prefixes.count; i++) {
+        var prefix = prefixes[i];
+        if (name.length > prefix.length && name.toUpperCase().startsWith(prefix))
+            return name.substr(prefix.length);
+    }
     return name;
 }
 function initialOf(name) {
@@ -330,6 +352,7 @@ function refreshMemoryState() {
 }
 function rescanLibrary() {
     var keep = currentGame() != null ? currentGame().folder : "";
+    stopRailMotion();
     resetUICache();
     widthCache = %[]; fitCache = %[];
     loadAliases();
@@ -338,9 +361,9 @@ function rescanLibrary() {
     for (var i = 0; i < folders.count; i++) games.add(buildGame(folders[i]));
     selectedFolder = games.count > 0 ? 0 : -1;
     for (var k = 0; k < games.count; k++) if (games[k].folder == keep) selectedFolder = k;
-    listTop = 0;
+    railPageStart = 0; railOffset = 0; railTarget = 0; listTop = 0;
     selectedFile = -1;
-    keepSelectionVisible();
+    keepSelectionVisible(false);
     refreshMemoryState();
     statusText = "";
     Debug.message("[launcher] scan: folders=" + games.count + " gameFiles=deferred");
@@ -368,11 +391,73 @@ function loadSelectedFiles() {
     selectedFile = game != null && game.filesReady ? game.entry : -1;
     dialogTop = 0;
 }
-function keepSelectionVisible() {
-    if (selectedFolder < listTop) listTop = selectedFolder;
-    if (selectedFolder >= listTop + VISIBLE_ROWS) listTop = selectedFolder - VISIBLE_ROWS + 1;
-    if (listTop > games.count - VISIBLE_ROWS) listTop = games.count - VISIBLE_ROWS;
-    if (listTop < 0) listTop = 0;
+function railPageEnd() { return Math.min(games.count, railPageStart + GAMES_PER_PAGE); }
+function railLimit() {
+    return Math.max(0, railPageEnd() - railPageStart - VISIBLE_ROWS) * GAME_ROW.step;
+}
+function clampRail(value) {
+    return Math.round(Math.max(0, Math.min(value, railLimit())));
+}
+function stopRailMotion() {
+    if (railHandler != null) {
+        System.removeContinuousHandler(railHandler);
+        railHandler = null;
+    }
+    railTarget = railOffset;
+}
+function positionRail(value) {
+    var offset = clampRail(value);
+    if (railHandler == null) railTarget = offset;
+    if (offset == railOffset) return;
+    railOffset = offset;
+    var top = railPageStart + (railOffset \ GAME_ROW.step);
+    if (top != listTop) {
+        listTop = top;
+        warmVisibleUICache();
+        drawnTop = top;
+    }
+    layoutRailRows();
+    drawRailChrome();
+}
+function railTick(tick) {
+    if (mode != "home" || launching) { stopRailMotion(); return; }
+    var progress = Math.min(1, Math.max(0, (tick - railStarted) / RAIL_SCROLL_MS));
+    var remaining = 1 - progress;
+    positionRail(railTarget + (railFrom - railTarget) * remaining * remaining * remaining);
+    if (progress == 1) stopRailMotion();
+}
+function scrollRailTo(value) {
+    var target = clampRail(value);
+    if (railHandler != null && target == railTarget) return;
+    if (target == railOffset) { stopRailMotion(); return; }
+    railTarget = target;
+    railFrom = railOffset;
+    railStarted = nowMs();
+    if (railHandler == null) {
+        railHandler = function(tick) { railTick(tick); };
+        System.addContinuousHandler(railHandler);
+    }
+}
+function keepSelectionVisible(animate) {
+    // A page change resets the scroll origin before exposing the selection.
+    var pageStart = (Math.max(0, selectedFolder) \ GAMES_PER_PAGE) * GAMES_PER_PAGE;
+    if (pageStart != railPageStart) {
+        stopRailMotion();
+        railPageStart = pageStart;
+        railOffset = 0; railTarget = 0;
+        animate = false;
+    }
+    var start = (selectedFolder - railPageStart) * GAME_ROW.step;
+    var target = railTarget;
+    if (start < target) target = start;
+    if (start + GAME_ROW.step > target + RAIL_VIEW.h)
+        target = start - (VISIBLE_ROWS - 1) * GAME_ROW.step;
+    if (animate) scrollRailTo(target);
+    else {
+        railOffset = clampRail(target);
+        railTarget = railOffset;
+        listTop = railPageStart + (railOffset \ GAME_ROW.step);
+    }
 }
 function selectFolder(index) {
     if (games.count == 0) return;
@@ -380,19 +465,133 @@ function selectFolder(index) {
     if (index >= games.count) index = 0;
     selectedFolder = index;
     loadSelectedFiles();
-    keepSelectionVisible();
     statusText = "";
 }
-function keyHint(x, y, key, label) {
-    circle(x + 12, y - 5, 12, C_LINE);
-    centered(x + 12, y, key, 12, C_FG, true);
-    text(x + 33, y, label, 12, C_MUTED, false);
+function inside(box, x, y) {
+    return x >= box.x && x < box.x + box.w && y >= box.y && y < box.y + box.h;
+}
+function controlVisible(control) {
+    if (control.action == "controls" || control.action == "rescan" || control.action == "exit") return true;
+    if (control.action == "emptyRefresh") return games.count == 0;
+    if (control.action == "prev" || control.action == "next") return games.count > GAMES_PER_PAGE;
+    return games.count > 0;
+}
+function controlAvailable(control) {
+    if (control.action == "prev") return railPageStart > 0;
+    if (control.action == "next") return railPageEnd() < games.count;
+    return true;
+}
+function controlAt(x, y) {
+    for (var i = 0; i < homeControls.count; i++) {
+        var control = homeControls[i];
+        if (controlVisible(control) && controlAvailable(control) && inside(control.box, x, y)) return control;
+    }
+    return null;
+}
+function drawControlGlyph(name, x, y, ink) {
+    var glyph = CONTROL_GLYPHS[name];
+    if (launcherGlyphs == null) {
+        centered(x, y + 4, glyph.text, 15, ink, true);
+        return;
+    }
+    // The atlas supplies separate 20px and 30px rows at the two canvas scales.
+    var size = pixels(20), half = size \ 2;
+    paintLayer.operateRect(pixels(x) - half, pixels(y) - half, launcherGlyphs,
+        glyph.index * size, uiScale == 1 ? 0 : 20, size, size, omAlpha, ink == C_MUTED ? 205 : 255);
+}
+function faceButton(x, y, key, ink, primary) {
+    roundRect(x - 10, y - 10, 20, 20, 10, primary ? 0x9D8BEB : 0xD7DAEA);
+    roundRect(x - 9, y - 9, 18, 18, 9, primary ? 0x45329E : C_CARD);
+    centered(x, y + 4, key, 12, ink, true);
+}
+function smallKey(x, y, key, ink) {
+    roundRect(x - 10, y - 10, 20, 20, 5, 0xD7DAEA);
+    roundRect(x - 9, y - 9, 18, 18, 4, C_CARD);
+    if (key == "+" || key == "−") {
+        rect(x - 4, y - 0.75, 8, 1.5, ink);
+        if (key == "+") rect(x - 0.75, y - 4, 1.5, 8, ink);
+    } else if (key == "up" || key == "down") drawControlGlyph(key, x, y, ink);
+    else centered(x, y + 4, key, 12, ink, true);
+}
+function commandLabel(x, y, label, icon, size, ink, primary, bold) {
+    if (icon == "") { centered(x, y + 5, label, size, ink, bold); return; }
+    var iconWidth = icon == "menu" ? 42 : (icon == "previous" || icon == "next") ? 12 : 20;
+    var labelWidth = label == "" ? 0 : widthOf(label, size, bold);
+    var gap = label == "" ? 0 : 8;
+    var left = x - (labelWidth + iconWidth + gap) / 2;
+    if (icon == "next") {
+        if (label != "") text(left, y + 5, label, size, ink, bold);
+        drawControlGlyph(icon, left + labelWidth + gap + iconWidth / 2, y, ink);
+        return;
+    }
+    var middle = left + iconWidth / 2;
+    if (icon == "previous" || icon == "picture") drawControlGlyph(icon, middle, y, ink);
+    else if (icon == "menu") {
+        smallKey(middle - 11, y, "+", ink);
+        smallKey(middle + 11, y, "−", ink);
+    } else faceButton(middle, y, icon, ink, primary);
+    if (label != "") text(left + iconWidth + gap, y + 5, label, size, ink, bold);
+}
+function paintHomeControl(control, state) {
+    var w = control.box.w, h = control.box.h;
+    var down = state == "down", over = state == "hover", disabled = state == "disabled";
+    var primary = control.primary && !disabled;
+    var fill = primary ? (down ? 0x412D96 : over ? 0x6D5BD0 : C_INK)
+                       : (down ? 0xD9D0F5 : over ? C_ACCENT : disabled ? C_CARD : C_ROW);
+    paintTo(control.layer);
+    clearLayer(control.layer);
+    var ink = disabled ? C_MUTED : primary ? C_PRIMARY_TEXT : C_FG;
+    if (control.label == "") {
+        if (down || over) roundRect(2, 2, w - 4, h - 4, 15, fill);
+        drawControlGlyph(control.icon, w / 2, h / 2, ink);
+    } else if (control.flat) {
+        roundRect(0, 0, w, h, control.primary ? 14 : 9, fill);
+        commandLabel(w / 2, h / 2, control.label, control.icon, control.primary ? 17 : 14, ink, primary, true);
+    } else {
+        var y = down ? 3 : 0, height = h - 3;
+        roundRect(0, 3, w, height, 10, primary ? 0x382680 : C_LINE);
+        roundRect(0, y, w, height, 10, fill);
+        commandLabel(w / 2, y + height / 2, control.label, control.icon, 15, ink, primary, true);
+    }
+    flushText();
+}
+function updateHomeControls() {
+    for (var i = 0; i < homeControls.count; i++) {
+        var control = homeControls[i], visible = controlVisible(control);
+        if (control.layer.visible != visible) control.layer.visible = visible;
+        if (!visible) continue;
+        var state = "normal";
+        if (!controlAvailable(control) || (control.action == "launch" && !memoryOk)) state = "disabled";
+        else if (mode == "home" && !launching) {
+            if (control == pressedControl && (pressKey >= 0 || control == hoverControl)) state = "down";
+            else if (control == hoverControl) state = "hover";
+        }
+        if (control.stamp != state) {
+            paintHomeControl(control, state);
+            control.stamp = state;
+        }
+    }
+}
+function keyHint(x, first, second, label) {
+    smallKey(x + 11, 692, first, C_FG);
+    smallKey(x + 35, 692, second, C_FG);
+    text(x + 58, 697, label, 14, C_MUTED, false);
+}
+function twoLineText(x, baseline, label, size, bold, color, width, spacing) {
+    var first = fitText(label, size, bold, width);
+    if (first == label) {
+        text(x, baseline, label, size, color, bold);
+        return;
+    }
+    var cut = first.length - 1;
+    text(x, baseline, label.substr(0, cut), size, color, bold);
+    text(x, baseline + spacing, fitText(label.substr(cut), size, bold, width), size, color, bold);
 }
 function findUICache(folder) {
     for (var i = 0; i < uiLayerCache.count; i++) if (uiLayerCache[i].folder == folder) return uiLayerCache[i];
     return null;
 }
-function roundImageCorners(layer, width, height, radius) {
+function roundImageCorners(layer, width, height, radius, topOnly = false) {
     radius = Math.min(radius, Math.floor(Math.min(width, height) / 2));
     for (var row = 0; row < radius; row++) {
         var d = radius - row - 0.5;
@@ -401,29 +600,84 @@ function roundImageCorners(layer, width, height, radius) {
         if (whole > 0) {
             layer.fillRect(0, row, whole, 1, 0);
             layer.fillRect(width - whole, row, whole, 1, 0);
-            layer.fillRect(0, height - row - 1, whole, 1, 0);
-            layer.fillRect(width - whole, height - row - 1, whole, 1, 0);
+            if (!topOnly) {
+                layer.fillRect(0, height - row - 1, whole, 1, 0);
+                layer.fillRect(width - whole, height - row - 1, whole, 1, 0);
+            }
         }
         layer.setMaskPixel(whole, row, Math.min(alpha, layer.getMaskPixel(whole, row)));
         layer.setMaskPixel(width - whole - 1, row, Math.min(alpha, layer.getMaskPixel(width - whole - 1, row)));
-        layer.setMaskPixel(whole, height - row - 1, Math.min(alpha, layer.getMaskPixel(whole, height - row - 1)));
-        layer.setMaskPixel(width - whole - 1, height - row - 1, Math.min(alpha, layer.getMaskPixel(width - whole - 1, height - row - 1)));
+        if (!topOnly) {
+            layer.setMaskPixel(whole, height - row - 1, Math.min(alpha, layer.getMaskPixel(whole, height - row - 1)));
+            layer.setMaskPixel(width - whole - 1, height - row - 1, Math.min(alpha, layer.getMaskPixel(width - whole - 1, height - row - 1)));
+        }
     }
 }
-function loadUIThumbnail(layer, path, width, height, radius) {
-    // Only preprocessed launcher-artwork PNGs reach this function. No source
-    // archive name or arbitrary game image is passed to the bitmap loader.
+function paintPreviewBackdrop(layer, width, height, dx, dy, dw, dh, sw, sh) {
+    // A small color field extends the picture's edges into the space around it.
+    // Keep it in the same cached surface as the sharp artwork.
+    var columns = 16, rows = 10;
+    if (previewBackdrop == null) {
+        previewBackdrop = new Bitmap();
+        previewBackdrop.setSize(columns, rows);
+    }
+    for (var row = 0; row < rows; row++) {
+        for (var column = 0; column < columns; column++) {
+            var u = ((column + 0.5) * width / columns - dx) / dw;
+            var v = ((row + 0.5) * height / rows - dy) / dh;
+            var centerU = Math.max(0.06, Math.min(0.94, u));
+            var centerV = Math.max(0.06, Math.min(0.94, v));
+            var red = 0, green = 0, blue = 0, weight = 0;
+            for (var tap = 0; tap < 4; tap++) {
+                var x = Math.round((centerU + (tap % 2 - 0.5) * 0.08) * (sw - 1));
+                var y = Math.round((centerV + ((tap \ 2) - 0.5) * 0.08) * (sh - 1));
+                var color = artworkScratch.getPixel(x, y), alpha = artworkScratch.getMaskPixel(x, y) / 255;
+                red += ((color >> 16) & 255) * alpha;
+                green += ((color >> 8) & 255) * alpha;
+                blue += (color & 255) * alpha;
+                weight += alpha;
+            }
+            var exposure = Math.max(Math.abs(u - 0.5), Math.abs(v - 0.5)) - 0.5;
+            var strength = 0.88 - Math.min(0.38, Math.max(0, exposure) * 1.5);
+            var neutral = 1 - strength * weight / 4;
+            var r = Math.round(red * strength / 4 + 59 * neutral);
+            var g = Math.round(green * strength / 4 + 56 * neutral);
+            var b = Math.round(blue * strength / 4 + 75 * neutral);
+            previewBackdrop.setPixel(column, row, (r << 16) | (g << 8) | b);
+            previewBackdrop.setMaskPixel(column, row, 255);
+        }
+    }
+    layer.stretchCopy(0, 0, width, height, previewBackdrop, 0, 0, columns, rows, stFastLinear);
+}
+function loadUIThumbnail(layer, path, width, height, radius, contain = false) {
+    // Draw the preprocessed thumbnails and the bundled logo at canvas size.
+    width = pixels(width); height = pixels(height); radius = pixels(radius);
     try {
         if (artworkScratch == null) artworkScratch = new Bitmap();
         artworkScratch.load(path);
         var sw = artworkScratch.width, sh = artworkScratch.height, sx = 0, sy = 0;
         if (sw <= 0 || sh <= 0) throw new Exception("图片尺寸无效");
-        if (sw * height > sh * width) { var croppedW = sh * width / height; sx = (sw - croppedW) / 2; sw = croppedW; }
-        else { var croppedH = sw * height / width; sy = (sh - croppedH) / 2; sh = croppedH; }
+        var dx = 0, dy = 0, dw = width, dh = height;
+        if (contain) {
+            var scale = Math.min(width / sw, height / sh);
+            dw = Math.max(1, Math.round(sw * scale)); dh = Math.max(1, Math.round(sh * scale));
+            if (width - dw <= 1 && height - dh <= 1) { dw = width; dh = height; }
+            dx = (width - dw) \ 2; dy = (height - dh) \ 2;
+        } else if (sw * height > sh * width) {
+            var croppedW = sh * width / height; sx = (sw - croppedW) / 2; sw = croppedW;
+        } else {
+            var croppedH = sw * height / width; sy = (sh - croppedH) / 2; sh = croppedH;
+        }
         clearLayer(layer);
-        layer.stretchCopy(0, 0, width, height, artworkScratch, Math.round(sx), Math.round(sy), Math.max(1, Math.round(sw)), Math.max(1, Math.round(sh)), stLinear);
+        if (contain && (dw < width || dh < height)) {
+            paintPreviewBackdrop(layer, width, height, dx, dy, dw, dh, sw, sh);
+            layer.operateStretch(dx, dy, dw, dh, artworkScratch, 0, 0, sw, sh, omAlpha, 255, stLinear);
+        } else {
+            layer.stretchCopy(dx, dy, dw, dh, artworkScratch, Math.round(sx), Math.round(sy),
+                Math.max(1, Math.round(sw)), Math.max(1, Math.round(sh)), stLinear);
+        }
         artworkScratch.setSize(1, 1);
-        roundImageCorners(layer, width, height, radius);
+        roundImageCorners(layer, width, height, radius, contain);
         uiArtworkLoads++;
         return true;
     } catch (e) {
@@ -447,95 +701,122 @@ function prepareCachedArtwork(entry, game, withPreview) {
     if (withPreview && entry.previewStamp != game.previewPath) {
         entry.previewLoaded = false;
         if (game.previewPath != "") {
-            if (entry.previewLayer == null) { entry.previewLayer = childLayer(388, 132, 860, 358); overlayLayer.bringToFront(); }
-            entry.previewLoaded = loadUIThumbnail(entry.previewLayer, game.previewPath, 860, 358, 30);
+            var box = PREVIEW_PANEL;
+            if (entry.previewLayer == null) {
+                entry.previewLayer = childLayer(box.x, box.y, box.w, box.h);
+                overlayLayer.bringToFront();
+            }
+            entry.previewLoaded = loadUIThumbnail(entry.previewLayer, game.previewPath, box.w, box.h, 18, true);
         } else if (entry.previewLayer != null) { invalidate entry.previewLayer; entry.previewLayer = null; }
         entry.previewStamp = game.previewPath;
     }
 }
-function drawGameAvatar(layer, game, x, y, selected) {
+function drawGameAvatar(layer, game, x, y) {
     var tone = TONES[game.seed % TONES.count];
-    roundRect(x, y, 44, 44, 14, selected ? C_CARD : tone.bg);
+    roundRect(x, y, 44, 44, 12, tone.bg);
     var entry = findUICache(game.folder);
-    if (entry != null && entry.avatarLoaded) layer.pileRect(x, y, entry.avatarLayer, 0, 0, 44, 44, 255);
+    if (entry != null && entry.avatarLoaded)
+        layer.pileRect(pixels(x), pixels(y), entry.avatarLayer, 0, 0, pixels(44), pixels(44), 255);
     else centered(x + 22, y + 30, game.initial, 20, tone.ink, false);
 }
 function drawRow(layer, game, selected) {
     paintTo(layer);
+    clearLayer(layer);
     var tone = TONES[game.seed % TONES.count];
-    if (selected) { clearLayer(layer); roundRect(0, 0, 320, 66, 19, C_ACCENT); }
-    drawGameAvatar(layer, game, 14, 11, selected);
-    text(72, 32, fitText(game.name, 18, selected, 222), 18, C_FG, selected);
-    text(72, 52, "本地游戏", 12, selected ? C_INK : C_MUTED, false);
-    if (selected) text(294, 40, "›", 20, C_INK, false);
+    if (selected) {
+        roundRect(0, 0, GAME_ROW.w, GAME_ROW.h, 12, tone.ink);
+        roundRect(1, 1, GAME_ROW.w - 2, GAME_ROW.h - 2, 11, tone.paper);
+    } else roundRect(0, 0, GAME_ROW.w, GAME_ROW.h, 12, C_ROW);
+    drawGameAvatar(layer, game, 10, 9);
+    text(65, 38, fitText(game.name, 18, selected, GAME_ROW.w - 99), 18, C_FG, selected);
+    if (selected) drawControlGlyph("next", GAME_ROW.w - 18, GAME_ROW.h / 2, tone.ink);
     flushText();
 }
 function drawBase() {
     paintTo(launcherLayer);
-    rect(0, 0, 1280, 720, C_BG);
-    text(86, 56, "KRKR", 25, C_FG, true);
-    text(173, 55, "ns", 14, C_INK, false);
-    text(216, 55, "游戏库", 13, C_MUTED, false);
-    roundRect(1133, 32, 115, 30, 15, C_CARD);
-    circle(1150, 47, 3, memoryOk ? 0x92AA86 : C_WARN);
-    text(1162, 52, memoryOk ? "准备就绪" : "内存受限", 12, C_MUTED, false);
-    text(41, 118, "你的游戏", 14, C_FG, true);
-    text(281, 116, "" + games.count + " 部作品", 11, C_MUTED, false);
-    text(46, 635, listTop > 0 ? "‹ 上一页" : "", 12, C_MUTED, false);
-    text(260, 635, listTop + VISIBLE_ROWS < games.count ? "下一页 ›" : "", 12, C_MUTED, false);
-    text(41, 698, "✚", 20, C_MUTED, false);
-    text(71, 696, "选择", 12, C_MUTED, false);
-    circle(137, 679, 8, C_LINE); centered(137, 682, "X", 8, C_FG, false);
-    circle(122, 692, 8, C_LINE); centered(122, 695, "Y", 8, C_FG, false);
-    circle(152, 692, 8, C_LINE); centered(152, 695, "A", 8, C_FG, false);
-    circle(137, 706, 8, C_LINE); centered(137, 709, "B", 8, C_FG, false);
-    keyHint(184, 696, "A", "开始");
-    keyHint(260, 696, "B", "返回");
-    keyHint(342, 696, "X", "启动选项");
-    keyHint(472, 696, "Y", "刷新");
+    rect(0, 0, UI_WIDTH, UI_HEIGHT, C_BG);
+    text(101, 54, "KRKR-ns", 29, C_FG, true);
+    rect(32, 77, 1216, 1, C_LINE);
+    if (!memoryOk) {
+        var warning = "内存受限，按住 R 进入 HBMenu";
+        text(1248 - widthOf(warning, 15, true), 53, warning, 15, C_WARN, true);
+    }
+    var library = LIBRARY_PANEL, game = GAME_PANEL;
+    roundRect(library.x, library.y + 4, library.w, library.h, 18, 0xE9E3D9);
+    roundRect(game.x, game.y + 4, game.w, game.h, 18, 0xE9E3D9);
+    roundRect(library.x, library.y, library.w, library.h, 18, C_CARD);
+    roundRect(game.x, game.y, game.w, game.h, 18, C_CARD);
+    text(52, 134, "游戏库", 21, C_FG, true);
+    var countText = "" + games.count + " 款";
+    text(395 - widthOf(countText, 14, false), 133, countText, 14, C_MUTED, false);
+    var paged = games.count > GAMES_PER_PAGE;
+    if (paged)
+        roundRect(PREV_PAGE.x, PREV_PAGE.y, NEXT_PAGE.x + NEXT_PAGE.w - PREV_PAGE.x, PREV_PAGE.h, 17, C_ROW);
+    rect(32, 666, 1216, 1, C_LINE);
+    if (games.count > 0) keyHint(32, "up", "down", "选择");
+    if (paged) keyHint(160, "L", "R", "翻页");
+    if (games.count > VISIBLE_ROWS) text(paged ? 286 : 160, 697, "拖动 / 滚轮滑动", 14, C_MUTED, false);
+    paintTo(railTrack);
+    clearLayer(railTrack);
+    roundRect(0, 0, 4, RAIL_VIEW.h, 2, C_LINE);
     flushText();
 }
-function paintCachedLetter(entry, game) {
-    paintTo(entry.letter);
-    clearLayer(entry.letter);
-    var position = INITIAL_POS[game.seed % TONES.count];
-    entry.letterX = 388 + position[0] - 95;
-    entry.letterY = 132 + position[1] - 136;
-    entry.letter.setPos(entry.letterX, entry.letterY);
-    centered(95, 136, game.initial, 123, position[2], false);
-    flushText();
-    uiCachePaints++;
+function drawRailChrome() {
+    var limit = railLimit();
+    var visible = limit > 0;
+    railTrack.visible = visible;
+    railThumb.visible = visible;
+    if (!visible) return;
+    var thumb = Math.max(24, Math.round(RAIL_VIEW.h * VISIBLE_ROWS / (railPageEnd() - railPageStart)));
+    if (thumb != railThumbHeight) {
+        railThumb.setSize(pixels(4), pixels(thumb));
+        paintTo(railThumb);
+        clearLayer(railThumb);
+        roundRect(0, 0, 4, thumb, 2, C_INK);
+        railThumbHeight = thumb;
+    }
+    railThumb.top = pixels(GAME_ROW.y + (RAIL_VIEW.h - thumb) * railOffset / limit);
 }
-function paintCachedDetail(entry, game, index, status) {
+function drawPageIndicator() {
+    var pages = (games.count + GAMES_PER_PAGE - 1) \ GAMES_PER_PAGE;
+    pageIndicator.visible = pages > 1;
+    if (pages <= 1) return;
+    var page = "" + ((railPageStart \ GAMES_PER_PAGE) + 1);
+    var total = " / " + pages;
+    var stamp = page + total;
+    if (stamp == pageIndicatorStamp) return;
+    paintTo(pageIndicator);
+    clearLayer(pageIndicator);
+    var pageWidth = widthOf(page, 16, true);
+    var x = (PAGE_INDICATOR.w - pageWidth - widthOf(total, 14, false)) / 2;
+    text(x, 22, page, 16, C_FG, true);
+    text(x + pageWidth, 22, total, 14, C_MUTED, false);
+    flushText();
+    pageIndicatorStamp = stamp;
+}
+function paintCachedDetail(entry, game, status) {
     paintTo(entry.detail);
     clearLayer(entry.detail);
-    text(0, 22, "" + (index + 1) + " / " + games.count + "    本地游戏", 12, C_MUTED, false);
-    text(0, 63, fitText(game.name, 30, true, 780), 30, C_FG, true);
-    if (status != "") text(0, 115, fitText(status, 14, false, 550), 14, C_WARN, false);
-    roundRect(604, 76, 240, 56, 20, memoryOk ? C_FG : C_LINE);
-    text(628, 111, "开始游戏", 18, memoryOk ? C_CARD : C_MUTED, true);
-    circle(815, 104, 13, C_CARD);
-    centered(815, 109, "A", 12, C_INK, true);
-    roundRect(520, 82, 64, 44, 16, C_CARD);
-    centered(552, 111, "选项", 14, C_MUTED, false);
-    roundRect(436, 82, 74, 44, 16, C_CARD);
-    centered(473, 111, "图片", 14, C_MUTED, false);
+    var titleWidth = LAUNCH_BUTTON.x - DETAIL_PANEL.x - 36;
+    if (status != "") {
+        text(12, 23, fitText(game.name, 21, true, titleWidth), 21, C_FG, true);
+        twoLineText(12, 37, status, 12, false, C_WARN, titleWidth, 12);
+    } else {
+        var size = widthOf(game.name, 29, true) <= titleWidth ? 29 : 23;
+        var baseline = widthOf(game.name, size, true) <= titleWidth ? 37 : 24;
+        twoLineText(12, baseline, game.name, size, true, C_FG, titleWidth, 23);
+    }
     flushText();
     uiCachePaints++;
 }
 function hideUICacheEntry(entry) {
     entry.row.visible = false;
-    entry.letter.visible = false;
     entry.detail.visible = false;
     // The plain list row belongs to the list, not to the selection highlight:
     // warmVisibleUICache owns its visibility.
     if (entry.previewLayer != null) entry.previewLayer.visible = false;
-    if (!isVoid(entry.rowY)) entry.row.top = entry.rowY;
-    entry.letter.setPos(entry.letterX, entry.letterY);
-    entry.letter.opacity = 255;
 }
 function resetUICache() {
-    stopMotion();
     paintTo(launcherLayer);
     if (uiLayerCache.count > 0) {
         for (var i = 0; i < uiLayerCache.count; i++) {
@@ -544,17 +825,13 @@ function resetUICache() {
             // Explicit invalidation detaches the children and frees pixels;
             // dropping the array alone would leave parent-owned layers alive.
             invalidate entry.row;
-            invalidate entry.letter;
             invalidate entry.detail;
             if (entry.plain != null) invalidate entry.plain;
             if (entry.avatarLayer != null) invalidate entry.avatarLayer;
             if (entry.previewLayer != null) invalidate entry.previewLayer;
         }
-        selectionLayer = childLayer(32, 144, 320, 66);
-        letterLayer = childLayer(784, 231, 190, 164);
-        detailLayer = childLayer(388, 510, 860, 144);
-        listLayer = childOf(launcherLayer, 32, 130, 340, 500);
-        listLayer.visible = true;
+        selectionLayer = childOf(listLayer, 0, 0, GAME_ROW.w, GAME_ROW.h);
+        detailLayer = childLayer(DETAIL_PANEL.x, DETAIL_PANEL.y, DETAIL_PANEL.w, DETAIL_PANEL.h);
         overlayLayer.bringToFront();
     }
     uiLayerCache = new Array();
@@ -562,7 +839,7 @@ function resetUICache() {
     uiCacheGeneration++;
     drawnTop = -1; drawnCount = -1;
 }
-function cachedUIFor(game, index, status, active) {
+function cachedUIFor(game, status, active) {
     var entry = null;
     for (var i = 0; i < uiLayerCache.count; i++) {
         if (uiLayerCache[i].folder == game.folder) { entry = uiLayerCache[i]; break; }
@@ -570,29 +847,34 @@ function cachedUIFor(game, index, status, active) {
     if (entry == null) {
         if (uiLayerCache.count < UI_CACHE_LIMIT) {
             if (uiLayerCache.count == 0) {
-                entry = %[row:selectionLayer, letter:letterLayer, detail:detailLayer, plain:childOf(listLayer, 0, 14, 320, 66)];
+                entry = %[row:selectionLayer, detail:detailLayer, plain:childOf(listLayer, 0, 0, GAME_ROW.w, GAME_ROW.h)];
             } else {
-                entry = %[row:childLayer(32,144,320,66), letter:childLayer(784,231,190,164), detail:childLayer(388,510,860,144), plain:childOf(listLayer, 0, 14, 320, 66)];
+                entry = %[
+                    row:childOf(listLayer, 0, 0, GAME_ROW.w, GAME_ROW.h),
+                    detail:childLayer(DETAIL_PANEL.x, DETAIL_PANEL.y, DETAIL_PANEL.w, DETAIL_PANEL.h),
+                    plain:childOf(listLayer, 0, 0, GAME_ROW.w, GAME_ROW.h)
+                ];
                 overlayLayer.bringToFront();
             }
             entry.avatarLayer = null; entry.previewLayer = null;
             entry.avatarStamp = "@new"; entry.previewStamp = "@new";
             entry.avatarLoaded = false; entry.previewLoaded = false;
+            entry.plainShown = false;
             uiLayerCache.add(entry);
         } else {
-            // Reuse the three oldest hidden layers rather than allocating
-            // more image memory. The active animated selection is protected.
+            // Keep the active selection and prefer recycling offscreen rows.
             for (var victim = 0; victim < uiLayerCache.count; victim++) {
                 var candidate = uiLayerCache[victim];
                 if (candidate == uiActiveEntry) continue;
-                if (entry == null || candidate.used < entry.used) entry = candidate;
+                if (entry == null || (entry.plainShown && !candidate.plainShown) ||
+                    (entry.plainShown == candidate.plainShown && candidate.used < entry.used)) entry = candidate;
             }
             hideUICacheEntry(entry);
+            entry.plainShown = false;
             uiCacheEvictions++;
         }
         entry.folder = game.folder;
-        entry.rowStamp = ""; entry.letterStamp = ""; entry.detailStamp = ""; entry.plainStamp = "";
-        entry.rowY = void;
+        entry.rowStamp = ""; entry.detailStamp = ""; entry.plainStamp = "";
     }
     entry.used = ++uiCacheClock;
     var tEntry = nowMs();
@@ -600,128 +882,100 @@ function cachedUIFor(game, index, status, active) {
     var tArt = nowMs();
     var commonStamp = game.folder + "|" + game.name + "|" + game.initial + "|" + game.seed;
     var rowStamp = commonStamp + "|" + game.avatarPath;
-    // The highlighted row, the big initial and the detail card are only ever
-    // displayed for the selected game. Painting them for every visible row made
-    // a page change pay for six cards while showing one.
+    // Paint the highlight and action panel only for the selected game.
     if (active && entry.rowStamp != rowStamp) {
         drawRow(entry.row, game, true);
         uiCachePaints++;
         entry.rowStamp = rowStamp;
     }
     var tRow = nowMs();
-    if (active && entry.letterStamp != commonStamp) { paintCachedLetter(entry, game); entry.letterStamp = commonStamp; }
-    var tLetter = nowMs();
-    var detailStamp = commonStamp + "|" + index + "|" + games.count + "|" + memoryOk + "|" + status;
+    var detailStamp = game.name + "|" + status;
     if (active && entry.detailStamp != detailStamp) {
-        paintCachedDetail(entry, game, index, status);
+        paintCachedDetail(entry, game, status);
         entry.detailStamp = detailStamp;
     }
     if (launcherTiming) {
         Debug.message("[launcher-entry] " + game.folder + " active=" + (active ? 1 : 0) +
-            " art=" + (tArt - tEntry) + " row=" + (tRow - tArt) + " letter=" + (tLetter - tRow) +
-            " detail=" + (nowMs() - tLetter));
+            " art=" + (tArt - tEntry) + " row=" + (tRow - tArt) +
+            " detail=" + (nowMs() - tRow));
     }
     return entry;
 }
 function warmVisibleUICache() {
     for (var k = 0; k < uiLayerCache.count; k++) uiLayerCache[k].plainShown = false;
-    for (var i = 0; i < VISIBLE_ROWS && listTop + i < games.count; i++) {
+    // The next row can be partly visible while the list is moving.
+    var end = railPageEnd();
+    for (var i = 0; i <= VISIBLE_ROWS && listTop + i < end; i++) {
         var index = listTop + i;
         var game = games[index];
-        var entry = cachedUIFor(game, index, index == selectedFolder ? statusText : "", index == selectedFolder);
+        var entry = cachedUIFor(game, index == selectedFolder ? statusText : "", index == selectedFolder);
         if (entry == null || entry.plain == null) continue;
-        // The plain row is painted once per game and then reused by every page
-        // that shows it; only its position changes on a page change.
         var plainStamp = game.folder + "|" + game.name + "|" + game.initial + "|" + game.seed + "|" + game.avatarPath;
         if (entry.plainStamp != plainStamp) {
-            clearLayer(entry.plain);
             drawRow(entry.plain, game, false);
             entry.plainStamp = plainStamp;
             uiCachePaints++;
         }
-        entry.plain.top = 14 + i * 78;
-        entry.plain.visible = true;
+        entry.listIndex = index;
         entry.plainShown = true;
     }
+}
+function layoutRailRows() {
     for (var k = 0; k < uiLayerCache.count; k++) {
-        var hidden = uiLayerCache[k];
-        if (!hidden.plainShown && hidden.plain != null) hidden.plain.visible = false;
+        var entry = uiLayerCache[k];
+        var y = entry.plainShown ? (entry.listIndex - railPageStart) * GAME_ROW.step - railOffset : -GAME_ROW.h;
+        var visible = y + GAME_ROW.h > 0 && y < RAIL_VIEW.h;
+        var selected = entry == uiActiveEntry;
+        if (visible && selected) entry.row.top = pixels(y);
+        if (visible && !selected) entry.plain.top = pixels(y);
+        entry.row.visible = visible && selected;
+        entry.plain.visible = visible && !selected;
     }
 }
+function showFeaturePanel(toneIndex, caption) {
+    var stamp = toneIndex + "|" + caption;
+    if (featureStamp != stamp) {
+        var tone = TONES[toneIndex];
+        paintTo(featurePanel);
+        clearLayer(featurePanel);
+        var x = PREVIEW_PANEL.w / 2, y = PREVIEW_PANEL.h / 2 - 18;
+        roundRect(0, 0, PREVIEW_PANEL.w, PREVIEW_PANEL.h, 18, tone.paper);
+        rect(0, PREVIEW_PANEL.h - 18, PREVIEW_PANEL.w, 18, tone.paper);
+        circle(x, y, 86, tone.bg);
+        roundRect(x - 57, y - 36, 114, 77, 12, tone.ribbon);
+        roundRect(x - 52, y - 41, 50, 74, 8, C_CARD);
+        roundRect(x + 2, y - 41, 50, 74, 8, C_CARD);
+        for (var line = 0; line < 3; line++) {
+            roundRect(x - 40, y - 23 + line * 11, 25 - line * 4, 2, 1, tone.ink);
+            roundRect(x + 14, y - 23 + line * 11, 25 - line * 4, 2, 1, tone.ink);
+        }
+        centered(x, y + 117, caption, 15, tone.ink, false);
+        flushText();
+        featureStamp = stamp;
+    }
+    featurePanel.visible = true;
+}
 function drawDetail(game) {
-    var entry = cachedUIFor(game, selectedFolder, statusText, true);
+    var entry = cachedUIFor(game, statusText, true);
     if (uiActiveEntry != entry) {
         if (uiActiveEntry != null) hideUICacheEntry(uiActiveEntry);
         uiActiveEntry = entry;
         selectionLayer = entry.row;
-        letterLayer = entry.letter;
         detailLayer = entry.detail;
     }
-    var heroTone = entry.previewLoaded ? -2 : game.seed % TONES.count;
-    if (activeHeroTone != heroTone) {
-        for (var i = 0; i < heroLayers.count; i++) heroLayers[i].visible = i == heroTone;
-        activeHeroTone = heroTone;
-    }
-    uiLetterX = entry.letterX;
-    letterLayer.setPos(entry.letterX, entry.letterY);
-    letterLayer.opacity = 255;
-    letterLayer.visible = !entry.previewLoaded;
-    if (entry.previewLayer != null) {
-        entry.previewLayer.setPos(388, 132);
-        entry.previewLayer.opacity = 255;
-        entry.previewLayer.visible = entry.previewLoaded;
-    }
+    if (entry.previewLayer != null) entry.previewLayer.visible = entry.previewLoaded;
+    if (entry.previewLoaded) featurePanel.visible = false;
+    else showFeaturePanel(game.seed % TONES.count, "未设置封面");
     detailLayer.visible = true;
 }
 function drawEmpty() {
-    drawBase();
-    for (var i = 0; i < heroLayers.count; i++) heroLayers[i].visible = false;
-    activeHeroTone = -1;
     selectionLayer.visible = false;
-    letterLayer.visible = false;
     detailLayer.visible = false;
+    showFeaturePanel(0, "游戏库为空");
     paintTo(launcherLayer);
-    roundRect(388, 132, 860, 458, 30, C_CARD);
-    circle(818, 264, 52, C_ACCENT);
-    spark(818, 264, 28, C_INK);
-    centered(818, 376, "暂无游戏", 26, C_FG, true);
-    centered(818, 417, "将游戏文件夹放入 SD:/switch/KRKR-ns/Game/", 14, C_MUTED, false);
-    roundRect(711, 462, 214, 52, 18, C_ACCENT);
-    centered(818, 495, "刷新游戏库  Y", 16, C_FG, true);
+    text(64, 201, "将游戏文件夹放入 SD 卡", 17, C_MUTED, false);
+    text(64, 235, "/switch/KRKR-ns/Game/", 17, C_INK, false);
     flushText();
-}
-function stopMotion() {
-    if (uiHandler != null) { System.removeContinuousHandler(uiHandler); uiHandler = null; }
-    if (uiMotionLayer != null) { uiMotionLayer.left = uiMotionX; uiMotionLayer.opacity = 255; uiMotionLayer = null; }
-    selectionLayer.top = uiToY;
-    letterLayer.left = uiLetterX;
-    letterLayer.opacity = 255;
-}
-function motionTick(tick) {
-    var age = Math.max(0, tick - uiBegan);
-    if (tick < uiNextTick && age < UI_MOTION_MS) return;
-    // Anchor the deadline to the start, so 60 Hz callback jitter cannot
-    // repeatedly skip every other frame. Interpolate from actual elapsed time.
-    uiNextTick = uiBegan + ((age \ UI_FRAME_MS) + 1) * UI_FRAME_MS;
-    var t = Math.min(1, age / UI_MOTION_MS);
-    var eased = 1 - (1 - t) * (1 - t);
-    selectionLayer.top = Math.round(uiFromY + (uiToY - uiFromY) * eased);
-    if (uiMotionLayer != null) {
-        uiMotionLayer.left = uiMotionX + Math.round(12 * (1 - eased));
-        uiMotionLayer.opacity = Math.round(190 + 65 * eased);
-    }
-    if (t >= 1) stopMotion();
-}
-function startMotion(oldY) {
-    uiFromY = oldY;
-    uiToY = 144 + (selectedFolder - listTop) * 78;
-    uiBegan = nowMs(); uiNextTick = uiBegan + UI_FRAME_MS;
-    selectionLayer.top = oldY;
-    uiMotionLayer = uiActiveEntry != null && uiActiveEntry.previewLoaded ? uiActiveEntry.previewLayer : letterLayer;
-    uiMotionX = uiActiveEntry != null && uiActiveEntry.previewLoaded ? 388 : uiLetterX;
-    uiMotionLayer.left = uiMotionX + 12;
-    uiMotionLayer.opacity = 190;
-    if (uiHandler == null) { uiHandler = function(tick) { motionTick(tick); }; System.addContinuousHandler(uiHandler); }
 }
 var drawnTop = -1, drawnCount = -1, drawnMemory = memoryOk;
 // Paging cost attribution: a marker file keeps the shipped launcher quiet.
@@ -731,40 +985,40 @@ function pageMark(label, start, extra) {
     if (launcherTiming) Debug.message("[launcher-page] " + label + "=" + (nowMs() - start) + "ms" + extra);
 }
 function redraw() {
-    if (games.count == 0) drawEmpty();
-    else {
-        var pageChanged = drawnTop != listTop || drawnCount != games.count || drawnMemory != memoryOk;
+    if (drawnCount != games.count || drawnMemory != memoryOk) {
+        drawBase();
+        drawnCount = games.count; drawnMemory = memoryOk;
+        if (games.count == 0) drawEmpty();
+    }
+    if (games.count > 0) {
+        var pageChanged = drawnTop != listTop;
         if (pageChanged) {
             var tPage = nowMs();
             warmVisibleUICache();
-            var tWarm = nowMs();
-            drawBase();
-            var tBase = nowMs();
-            pageMark("warm", tPage, " entries=" + uiLayerCache.count);
-            pageMark("base", tWarm, " paints=" + uiCachePaints + " evictions=" + uiCacheEvictions);
-            pageMark("page", tPage, " top=" + listTop + " total=" + (tBase - tPage));
-            drawnTop = listTop; drawnCount = games.count; drawnMemory = memoryOk;
+            pageMark("warm", tPage, " top=" + listTop + " entries=" + uiLayerCache.count +
+                " paints=" + uiCachePaints + " evictions=" + uiCacheEvictions);
+            drawnTop = listTop;
         }
-        var game = currentGame();
         var tDetail = nowMs();
-        drawDetail(game);
+        drawDetail(currentGame());
+        layoutRailRows();
         if (pageChanged) pageMark("detail", tDetail, "");
-        selectionLayer.visible = true;
-        uiToY = 144 + (selectedFolder - listTop) * 78;
-        uiActiveEntry.rowY = uiToY;
-        selectionLayer.top = uiToY;
     }
+    drawRailChrome();
+    drawPageIndicator();
+    updateHomeControls();
     overlayLayer.visible = false;
     if (launching) drawLaunching();
     else if (mode == "entry") drawEntryDialog();
     else if (mode == "artwork") drawArtworkDialog();
     else if (mode == "exit") drawExitConfirm();
+    else if (mode == "controls") drawControls();
 }
 function modalStart(x, y, w, h) {
-    stopMotion();
+    stopRailMotion();
     paintTo(overlayLayer); clearLayer(overlayLayer);
-    overlayLayer.fillRect(0, 0, 1280, 720, 0x90302D3C);
-    roundRect(x, y + 5, w, h, 26, 0xD1C9DA);
+    overlayLayer.fillRect(0, 0, canvasWidth, canvasHeight, 0x9017192E);
+    roundRect(x - 1, y - 1, w + 2, h + 2, 27, C_LINE);
     roundRect(x, y, w, h, 26, C_CARD);
     overlayLayer.visible = true;
 }
@@ -777,9 +1031,9 @@ function drawEntryDialog() {
     modalStart(360, 128, 560, 464);
     text(392, 179, "启动选项", 24, C_FG, true);
     roundRect(666, 149, 172, 34, 12, C_ACCENT);
-    centered(752, 172, "游戏图片  ›", 13, C_FG, false);
-    text(870, 174, "×", 24, C_MUTED, false);
-    text(392, 217, "通常直接开始即可；仅在需要时更换启动文件。", 13, C_MUTED, false);
+    commandLabel(752, 166, "游戏图片", "picture", 13, C_FG, false, false);
+    drawControlGlyph("close", 880, 165, C_MUTED);
+    text(392, 217, "选择启动文件", 14, C_MUTED, false);
     var game = currentGame();
     var count = game != null && game.filesReady ? game.files.count : 0;
     for (var i = 0; i < DIALOG_ROWS && dialogTop + i < count; i++) {
@@ -791,13 +1045,14 @@ function drawEntryDialog() {
     if (count == 0) text(402, 294, "未找到可用的启动文件", 16, C_MUTED, false);
     text(392, 521, "↑↓ 选择文件  ·  → 图片  ·  A 确认  ·  B 返回", 13, C_MUTED, false);
     roundRect(720, 542, 176, 34, 12, C_ACCENT);
-    centered(808, 565, "完成  A", 14, C_FG, true);
+    commandLabel(808, 559, "完成", "A", 14, C_FG, false, true);
     flushText();
 }
 function artworkRoleName() { return artworkRole == "preview" ? "预览图" : "头像"; }
 function artworkPageCount() { return (artworkItems.count + 5) \ 6; }
 function artworkFailureLabel(message) {
-    if (message.indexOf("Artwork format is unreadable") >= 0) return "需专用解码";
+    if (message.indexOf("Unsupported XP3 artwork filter") >= 0) return "读取规则不支持";
+    if (message.indexOf("Unrecognized artwork image format") >= 0) return "图片格式无法识别";
     if (message.indexOf("exceeds") >= 0) return "图片过大";
     return "读取失败";
 }
@@ -806,8 +1061,7 @@ function artworkTileY(slot) { return 224 + (slot \ 3) * 164; }
 function ensureArtworkGrid() {
     if (artworkGrid.count != 0) return;
     for (var i = 0; i < 6; i++) {
-        var layer = new Layer(launcherWindow, overlayLayer);
-        layer.setSize(220, 108); layer.type = ltAlpha; layer.visible = false;
+        var layer = childOf(overlayLayer, 0, 0, 220, 108);
         artworkGrid.add(layer);
     }
 }
@@ -845,15 +1099,15 @@ function drawArtworkSelection() {
     for (var i = 0; i < 6 && artworkPage * 6 + i < artworkItems.count; i++) drawArtworkTile(i);
     flushText();
 }
-function artworkButton(x, y, width, label, selected) {
+function artworkButton(x, y, width, label, selected, icon = "") {
     roundRect(x, y, width, 34, 12, selected ? C_ACCENT : C_LINE);
-    centered(x + width / 2, y + 23, label, 13, C_FG, false);
+    commandLabel(x + width / 2, y + 17, label, icon, 13, C_FG, false, false);
 }
 function drawArtworkDialog() {
     ensureArtworkGrid();
     modalStart(224, 78, 832, 580);
     text(256, 124, "游戏图片", 24, C_FG, true);
-    text(1009, 121, "×", 23, C_MUTED, false);
+    drawControlGlyph("close", 1018, 113, C_MUTED);
     artworkButton(256, 144, 164, "预览图", artworkRole == "preview" || (artworkFocus == "top" && artworkTopFocus == 0));
     artworkButton(432, 144, 164, "头像", artworkRole == "avatar" || (artworkFocus == "top" && artworkTopFocus == 1));
     artworkButton(724, 144, 142, "游戏 CG", artworkSourceMode == "game" || (artworkFocus == "top" && artworkTopFocus == 2));
@@ -862,7 +1116,7 @@ function drawArtworkDialog() {
     if (status == "") {
         status = artworkItems.count > 0 ? "找到 " + artworkItems.count + " 张图片，选择后可用作" + artworkRoleName() + "。" : "未找到可用图片。";
         if (artworkWarnings) status += " 不可用的图片可改用自定义图片。";
-        if (artworkTruncated) status += " 已显示可浏览的图片。";
+        if (artworkTruncated) status += " 部分目录超出读取范围。";
     }
     text(256, 207, fitText(status, 13, false, 764), 13, C_MUTED, false);
     if (artworkStage == "scan") {
@@ -877,15 +1131,16 @@ function drawArtworkDialog() {
         for (var i = 0; i < 6; i++) {
             drawArtworkTile(i);
             var key = artworkPage * 6 + i < artworkItems.count ? artworkItems[artworkPage * 6 + i].source : "";
-            artworkGrid[i].setPos(artworkTileX(i) + 8, artworkTileY(i) + 8);
+            artworkGrid[i].setPos(pixels(artworkTileX(i) + 8), pixels(artworkTileY(i) + 8));
             artworkGrid[i].visible = key != "" && artworkGridKeys[i] == key && artworkGridReady[i];
         }
     }
     artworkButton(256, 568, 142, "恢复默认", artworkFocus == "actions" && artworkActionFocus == 0);
     artworkButton(410, 568, 142, "重新扫描", artworkFocus == "actions" && artworkActionFocus == 1);
-    artworkButton(696, 568, 50, "‹", artworkFocus == "actions" && artworkActionFocus == 2);
-    artworkButton(756, 568, 50, "›", artworkFocus == "actions" && artworkActionFocus == 3);
-    artworkButton(838, 568, 186, artworkStage == "apply" ? "正在设置…" : "用作" + artworkRoleName() + "  A", artworkFocus == "actions" && artworkActionFocus == 4);
+    artworkButton(696, 568, 50, "", artworkFocus == "actions" && artworkActionFocus == 2, "previous");
+    artworkButton(756, 568, 50, "", artworkFocus == "actions" && artworkActionFocus == 3, "next");
+    artworkButton(838, 568, 186, artworkStage == "apply" ? "正在设置…" : "用作" + artworkRoleName(),
+        artworkFocus == "actions" && artworkActionFocus == 4, artworkStage == "apply" ? "" : "A");
     text(256, 631, "↑↓←→ 选择 · A 应用 · B 返回 · X 用途 · Y 来源 · L/R 翻页", 12, C_MUTED, false);
     if (artworkItems.count > 0) text(857, 631, "" + (artworkPage + 1) + " / " + artworkPageCount(), 12, C_MUTED, false);
     flushText();
@@ -903,14 +1158,6 @@ function startArtworkGridPage() {
 }
 function useArtworkResult(result) {
     artworkItems = result.items;
-    // Cache generated paths, not extra pixel layers, for the whole scan. A
-    // returning page reads only its owned PNGs rather than decoding game CG.
-    for (var i = 0; i < artworkItems.count; i++) {
-        var item = artworkItems[i];
-        if (isVoid(item.gridAttempted)) {
-            item.gridPath = ""; item.gridAttempted = false; item.gridFailed = false; item.gridError = "";
-        }
-    }
     artworkWarnings = result.warnings.count > 0;
     artworkTruncated = result.truncated;
     artworkSelected = artworkItems.count > 0 ? 0 : -1; artworkPage = 0;
@@ -932,7 +1179,7 @@ function chooseArtworkSource(source, force) {
 function openArtwork() {
     var game = currentGame(); if (game == null) return;
     artworkReturnMode = mode == "entry" ? "entry" : "home";
-    stopMotion(); artworkFolder = game.folder;
+    artworkFolder = game.folder;
     artworkRole = "preview"; artworkScanCache = %[]; artworkFocus = "grid";
     mode = "artwork";
     chooseArtworkSource("game", false);
@@ -952,7 +1199,7 @@ function applyArtwork() {
     if (artworkStage == "scan" || artworkStage == "apply" || artworkSelected < 0 || artworkSelected >= artworkItems.count) return;
     var item = artworkItems[artworkSelected];
     if (item.gridFailed) {
-        artworkMessage = item.gridError == "需专用解码" ? "此图片需要专用解码，请使用自定义图片。" : "此图片暂不可用，请换一张或重新扫描。";
+        artworkMessage = item.gridError == "读取规则不支持" ? "封面选择器无法读取此资源包的图片，请选择自定义图片。" : "此图片暂不可用，请换一张或重新扫描。";
         drawArtworkDialog(); return;
     }
     artworkApplySource = artworkItems[artworkSelected].source;
@@ -1133,8 +1380,27 @@ function drawExitConfirm() {
     text(452, 330, "退出启动器，回到 HBMenu。", 14, C_MUTED, false);
     roundRect(452, 392, 170, 48, 16, C_ACCENT);
     roundRect(642, 392, 186, 48, 16, C_LINE);
-    centered(537, 424, "退出  A", 16, C_FG, true);
-    centered(735, 424, "取消  B", 16, C_FG, false);
+    commandLabel(537, 416, "退出", "A", 16, C_FG, false, true);
+    commandLabel(735, 416, "取消", "B", 16, C_FG, false, false);
+    flushText();
+}
+function drawControls() {
+    modalStart(238, 120, 804, 480);
+    text(276, 172, "手柄操作", 24, C_FG, true);
+    text(276, 218, "游戏库", 17, C_FG, true);
+    text(276, 249, "方向键 / 左摇杆选择  ·  L / R 翻页  ·  A 确认  ·  B 返回", 16, C_FG, false);
+    text(276, 278, "X 启动选项  ·  Y 重新扫描", 16, C_MUTED, false);
+    rect(276, 300, 728, 1, C_LINE);
+    text(276, 332, "游戏内", 17, C_FG, true);
+    text(276, 362, "左摇杆移动光标  ·  A 左键  ·  B 右键  ·  X 回车  ·  Y 空格", 16, C_FG, false);
+    text(276, 391, "方向键导航  ·  右摇杆 / L / R 滚动  ·  + 键发送 Esc  ·  按住 ZR 快进", 16, C_FG, false);
+    text(276, 420, "− 快速存档  ·  ZL 快速读档，快捷键由游戏决定", 16, C_MUTED, false);
+    rect(276, 442, 728, 1, C_LINE);
+    text(276, 474, "单只 Joy-Con 横握", 17, C_FG, true);
+    text(276, 504, "横握时的右 / 下 / 上 / 左面键对应 A / B / X / Y", 16, C_FG, false);
+    text(276, 533, "SL / SR 对应 L / R，按住摇杆按键可快进", 16, C_MUTED, false);
+    roundRect(868, 541, 136, 38, 12, C_ACCENT);
+    commandLabel(936, 560, "关闭", "B", 15, C_FG, false, true);
     flushText();
 }
 function drawLaunching() {
@@ -1180,20 +1446,19 @@ function launcherTick(tick) {
     if (tick - launchArmedTick < 16) return;
     launchArmed = false;
     if (launchHandler != null) { System.removeContinuousHandler(launchHandler); launchHandler = null; }
-    stopMotion();
     performLaunch();
 }
 function requestLaunch() {
     if (launching || currentGame() == null) return;
     refreshMemoryState();
     if (!memoryOk) { statusText = "请使用完整内存模式进入 HBMenu。"; drawnTop = -1; redraw(); return; }
-    stopMotion();
     launching = true; launchArmed = true; launchPasses = 0;
     if (launchHandler == null) { launchHandler = function(tick) { launcherTick(tick); }; System.addContinuousHandler(launchHandler); }
     redraw();
 }
 function rescanLibraryAndRedraw() {
-    stopMotion(); rescanLibrary(); drawnTop = -1; redraw();
+    rescanLibrary();
+    redraw();
 }
 function closeDialog(confirm) {
     var game = currentGame();
@@ -1211,23 +1476,72 @@ function runAction(action) {
     else if (action == "entry" && currentGame() != null) {
         try { ensureGameFiles(currentGame()); loadSelectedFiles(); mode = "entry"; keepDialogVisible(); drawEntryDialog(); }
         catch (e) { statusText = "无法读取启动选项：" + e.message; redraw(); }
-    } else if (action == "rescan") rescanLibraryAndRedraw();
+    } else if (action == "prev") pageRail(-1);
+    else if (action == "next") pageRail(1);
+    else if (action == "rescan" || action == "emptyRefresh") rescanLibraryAndRedraw();
+    else if (action == "controls") { mode = "controls"; drawControls(); }
     else if (action == "exit") { mode = "exit"; drawExitConfirm(); }
-    else if (action == "doExit") System.exit(0);
+    else if (action == "doExit") Storages.requestLauncherExit();
     else if (action == "dialogClose") closeDialog();
+}
+function cancelHomePress() {
+    if (pressHandler != null) {
+        System.removeContinuousHandler(pressHandler);
+        pressHandler = null;
+    }
+    pressedControl = null; pressKey = -1;
+    updateHomeControls();
+}
+function beginHomePress(control, key) {
+    if (control == null || pressedControl != null) return;
+    pressedControl = control; pressKey = key; pressStarted = nowMs();
+    updateHomeControls();
+}
+function releaseHomePress() {
+    if (pressedControl == null || pressHandler != null) return;
+    // Keep the pressed frame visible when down and up arrive in one update.
+    pressHandler = function(tick) {
+        if (tick - pressStarted < 60) return;
+        var action = pressedControl.action;
+        cancelHomePress();
+        if (mode == "home" && !launching) runAction(action);
+    };
+    System.addContinuousHandler(pressHandler);
+}
+function pressHomeAction(action, key) {
+    for (var i = 0; i < homeControls.count; i++) {
+        var control = homeControls[i];
+        if (control.action == action && controlVisible(control) && controlAvailable(control)) {
+            beginHomePress(control, key);
+            return;
+        }
+    }
+}
+function setHoverControl(control) {
+    if (control == hoverControl) return;
+    hoverControl = control;
+    updateHomeControls();
 }
 function moveRail(delta) {
     if (games.count == 0) return;
-    var oldY = selectionLayer.top, oldTop = listTop;
-    stopMotion(); selectFolder(selectedFolder + delta); redraw();
-    if (oldTop == listTop) startMotion(oldY);
+    var end = railPageEnd();
+    var first = railPageStart + ((railTarget + GAME_ROW.step - 1) \ GAME_ROW.step);
+    var last = railPageStart + ((railTarget + RAIL_VIEW.h - GAME_ROW.h) \ GAME_ROW.step);
+    var index = selectedFolder + delta;
+    if (selectedFolder < first) index = first;
+    if (selectedFolder > last) index = last;
+    index = Math.max(railPageStart, Math.min(index, end - 1));
+    if (index == selectedFolder) return;
+    selectFolder(index);
+    keepSelectionVisible(true);
+    redraw();
 }
 function pageRail(delta) {
-    if (games.count == 0) return;
-    var index = selectedFolder + delta * VISIBLE_ROWS;
-    if (index < 0) index = 0;
-    if (index >= games.count) index = games.count - 1;
-    stopMotion(); selectFolder(index); redraw();
+    var first = railPageStart + delta * GAMES_PER_PAGE;
+    if (first < 0 || first >= games.count) return;
+    selectFolder(first);
+    keepSelectionVisible(false);
+    redraw();
 }
 function moveEntry(delta) {
     var game = currentGame();
@@ -1238,7 +1552,8 @@ function moveEntry(delta) {
     keepDialogVisible(); drawEntryDialog();
 }
 launcherWindow.onMouseDown = function(x, y, button, shift) {
-    if (launching) return;
+    if (launching || button != mbLeft) return;
+    x /= uiScale; y /= uiScale;
     if (mode == "artwork") { artworkMouse(x, y); return; }
     if (mode == "entry") {
         if (x >= 666 && x < 838 && y >= 149 && y < 183) { openArtwork(); return; }
@@ -1251,34 +1566,73 @@ launcherWindow.onMouseDown = function(x, y, button, shift) {
         return;
     }
     if (mode == "exit") {
-        if (x >= 452 && x < 622 && y >= 392 && y < 440) System.exit(0);
+        if (x >= 452 && x < 622 && y >= 392 && y < 440) Storages.requestLauncherExit();
         else if (x >= 642 && x < 828 && y >= 392 && y < 440) closeDialog();
         return;
     }
-    if (y >= 674) {
-        if (x >= 184 && x < 252) runAction("launch");
-        else if (x >= 260 && x < 334) runAction("exit");
-        else if (x >= 342 && x < 462) runAction("entry");
-        else if (x >= 472 && x < 576) runAction("rescan");
+    if (mode == "controls") {
+        if ((x >= 868 && x < 1004 && y >= 541 && y < 579) ||
+            x < 238 || x >= 1042 || y < 120 || y >= 600) closeDialog();
         return;
     }
-    if (games.count == 0) { if (x >= 711 && x < 925 && y >= 462 && y < 514) runAction("rescan"); return; }
-    if (x >= 32 && x < 352 && y >= 144 && y < 612) {
-        var index = listTop + ((y - 144) \ 78);
-        if (index < games.count && index != selectedFolder) {
-            var oldY = selectionLayer.top; stopMotion(); selectFolder(index); redraw(); startMotion(oldY);
+    if (pressedControl != null) return;
+    var control = controlAt(x, y);
+    setHoverControl(control);
+    if (games.count > 0 && inside(RAIL_VIEW, x, y)) {
+        stopRailMotion();
+        railPointer = true; railDragging = false;
+        railStartY = y; railStartOffset = railOffset;
+        updateHomeControls();
+    } else beginHomePress(control, -1);
+};
+launcherWindow.onMouseMove = function(x, y, shift) {
+    if (launching || mode != "home") return;
+    x /= uiScale; y /= uiScale;
+    if (railPointer) {
+        if (Math.abs(y - railStartY) >= 6) railDragging = true;
+        if (railDragging) positionRail(railStartOffset + railStartY - y);
+    } else setHoverControl(controlAt(x, y));
+};
+launcherWindow.onMouseUp = function(x, y, button, shift) {
+    if (launching || mode != "home" || button != mbLeft) return;
+    x /= uiScale; y /= uiScale;
+    var control = controlAt(x, y);
+    setHoverControl(control);
+    if (railPointer) {
+        var tap = !railDragging && Math.abs(y - railStartY) < 6;
+        railPointer = false; railDragging = false;
+        if (!tap || !inside(RAIL_VIEW, x, y)) return;
+        var offset = railOffset + y - RAIL_VIEW.y;
+        var index = railPageStart + (offset \ GAME_ROW.step);
+        if (offset % GAME_ROW.step < GAME_ROW.h && index < railPageEnd() && index != selectedFolder) {
+            selectFolder(index);
+            keepSelectionVisible(true);
+            redraw();
         }
-    } else if (x >= 992 && x < 1232 && y >= 586 && y < 642) runAction("launch");
-    else if (x >= 824 && x < 898 && y >= 592 && y < 636) runAction("artwork");
-    else if (x >= 908 && x < 972 && y >= 592 && y < 636) runAction("entry");
-    else if (x >= 32 && x < 174 && y >= 616 && y < 652) pageRail(-1);
-    else if (x >= 240 && x < 352 && y >= 616 && y < 652) pageRail(1);
+    } else if (pressedControl != null && pressKey < 0 && pressHandler == null) {
+        if (pressedControl == control) releaseHomePress();
+        else cancelHomePress();
+    }
+};
+launcherWindow.onMouseLeave = function() {
+    railPointer = false; railDragging = false;
+    setHoverControl(null);
+    if (pressedControl != null && pressKey < 0 && pressHandler == null) cancelHomePress();
+};
+launcherWindow.onDeactivate = function() {
+    railPointer = false; railDragging = false;
+    setHoverControl(null);
+    cancelHomePress();
+    stopRailMotion();
+    updateHomeControls();
 };
 launcherWindow.onKeyDown = function(key, shift) {
     if (launching) return;
     // Switch: physical A=PAD1, B=PAD2, X=PAD3, Y=PAD4.
     var confirm = key == 0x1C0 || key == 0x0D || key == 0x20;
     var back = key == 0x1C1 || key == 0x1B;
+    var controls = key == 0x1C6 || key == 0x1C7;
+    if (mode == "controls") { if (confirm || back || controls) closeDialog(); return; }
     if (mode == "artwork") { artworkKey(key, confirm, back); return; }
     if (mode == "entry") {
         if (key == 0x27 || key == 0x1B7) openArtwork();
@@ -1288,17 +1642,29 @@ launcherWindow.onKeyDown = function(key, shift) {
         else if (back) closeDialog(false);
         return;
     }
-    if (mode == "exit") { if (confirm) System.exit(0); else if (back) closeDialog(); return; }
+    if (mode == "exit") { if (confirm) Storages.requestLauncherExit(); else if (back) closeDialog(); return; }
+    if (pressedControl != null || railPointer) return;
     if (key == 0x26 || key == 0x1B6) moveRail(-1);
     else if (key == 0x28 || key == 0x1B8) moveRail(1);
-    else if (key == 0x25 || key == 0x1B5) pageRail(-1);
-    else if (key == 0x27 || key == 0x1B7) pageRail(1);
-    else if (key == 0x1C2) runAction("entry");
-    else if (key == 0x1C3) runAction("rescan");
-    else if (back) runAction("exit");
-    else if (confirm) runAction("launch");
+    else if (key == 0x25 || key == 0x1B5 || key == 0x1C4) pressHomeAction("prev", key);
+    else if (key == 0x27 || key == 0x1B7 || key == 0x1C5) pressHomeAction("next", key);
+    else if (key == 0x1C2) pressHomeAction("entry", key);
+    else if (key == 0x1C3) pressHomeAction(games.count == 0 ? "emptyRefresh" : "rescan", key);
+    else if (controls) pressHomeAction("controls", key);
+    else if (back) pressHomeAction("exit", key);
+    else if (confirm) pressHomeAction("launch", key);
 };
-launcherWindow.onMouseWheel = function(shift, delta, x, y) { if (!launching && mode == "home") moveRail(delta > 0 ? -1 : 1); };
+launcherWindow.onKeyUp = function(key, shift) {
+    if (!launching && mode == "home" && pressKey == key) releaseHomePress();
+};
+launcherWindow.onMouseWheel = function(shift, delta, x, y) {
+    if (!launching && mode == "home" && !railPointer && pressedControl == null &&
+        inside(LIBRARY_PANEL, x / uiScale, y / uiScale) && delta != 0)
+        scrollRailTo(railTarget + (delta > 0 ? -1 : 1) * GAME_ROW.step);
+};
+buildLauncherArt();
+paintTo(launcherLayer);
+bootMark("art");
 rescanLibrary();
 bootMark("scan");
 redraw();
@@ -1307,6 +1673,7 @@ launcherWindow.visible = true;
 Debug.message("[launcher] ready, folders=" + games.count + " gameFiles=deferred; A=confirm B=back X=options Y=refresh");
 if (Storages.isExistentStorage("sdmc:/switch/KRKR-ns/autocycle.txt") && games.count > 0) {
     selectFolder(Storages.getAutocycleRound() % games.count);
+    keepSelectionVisible(false);
     requestLaunch();
 }
 // Test harness: a marker file names one game to enter without touching the
@@ -1330,6 +1697,7 @@ global.autolaunchRequest = function(target, index) {
         if (pick >= 0) {
             Debug.message("[autolaunch] launching folder=" + games[pick].folder + " index=" + pick);
             selectFolder(pick);
+            keepSelectionVisible(false);
             requestLaunch();
         } else {
             Debug.message("[autolaunch] target not found, picker stays: target=" + target + " index=" + index);

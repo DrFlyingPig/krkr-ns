@@ -31,6 +31,7 @@
 #include <mutex>
 #include <cstring>
 #include "KrkrNSLog.h"
+#include "KrkrNSPerf.h"
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -245,6 +246,11 @@ static tTVPAtExit TVPClearFaceListAtExit
 // game's archive-backed private faces once all of its script objects are gone.
 void TVPClearPrivateFontsForEngineRestart() {
 	if( FreeTypeFaceList ) FreeTypeFaceList->ClearPrivateFonts();
+	// Font.addFont can pass an unqualified storage name. Its bytes belong
+	// to the old game's search paths even if the next game uses that name.
+	std::lock_guard<std::mutex> lock(gFontFileCacheMutex);
+	gFontFileCache.clear();
+	gFontFileCacheBytes = 0;
 }
 //---------------------------------------------------------------------------
 bool TVPAddFontToFreeType( const ttstr& storage, std::vector<tjs_string>* faces ) {
@@ -823,11 +829,13 @@ bool tGenericFreeTypeFace::OpenFaceByIndex(tjs_uint index, FT_Face & face)
  */
 tFreeTypeFace::tFreeTypeFace(const std::vector<tjs_string> &fontname, tjs_uint32 options)
 {
+	KrkrNSPerfScope perf(KrkrNSPerfOp::FontFaceCreate);
 	TVPInitializeFont();
 	TVPInitializeFaceList();
 
 	// フィールドをクリア
 	Options = options;
+	MetricsWithAlternateOptions = (options & GlyphLoadOptions) != 0;
 	Height = 10;
 
 	tjs_size count = fontname.size();
@@ -923,12 +931,43 @@ tFreeTypeFace::tFreeTypeFace(const std::vector<tjs_string> &fontname, tjs_uint32
  */
 tFreeTypeFace::~tFreeTypeFace()
 {
-	GlyphMetricsPageTable * entry;
-	GlyphMetricsCacheForHeightHash::tIterator i;
-	for(i = GlyphMetricsCacheForHeight.GetFirst(); !i.IsNull(); i++)
-	{
-		entry = i.GetValue();
-		delete entry;
+	ClearGlyphMetrics();
+}
+
+void tFreeTypeFace::ClearGlyphMetrics()
+{
+	for (auto i = GlyphMetricsCacheForHeight.GetFirst(); !i.IsNull(); i++)
+		delete i.GetValue();
+	GlyphMetricsCacheForHeight.Clear();
+	GlyphMetricsCache = nullptr;
+	MetricsWithAlternateOptions = false;
+}
+
+bool tFreeTypeFace::MatchesFontRequest(const std::vector<tjs_string> &names, tjs_uint32 options) const
+{
+	if (Options != options || Faces.size() != names.size()) return false;
+	for (std::size_t i = 0; i < names.size(); ++i)
+		if (Faces[i]->FontName != names[i]) return false;
+	return true;
+}
+
+void tFreeTypeFace::PrepareForReuse()
+{
+	// A new face starts with the default glyph-loading flags. Keep metrics
+	// only if they were computed with those flags and fit the retained budget.
+	Options &= ~GlyphLoadOptions;
+	if (MetricsWithAlternateOptions) {
+		ClearGlyphMetrics();
+		return;
+	}
+	constexpr std::size_t maxPages = 64;
+	std::size_t pages = 0;
+	for (auto i = GlyphMetricsCacheForHeight.GetFirst(); !i.IsNull(); i++) {
+		pages += i.GetValue()->AllocatedPages();
+		if (pages > maxPages) {
+			ClearGlyphMetrics();
+			break;
+		}
 	}
 }
 //---------------------------------------------------------------------------
@@ -1013,13 +1052,14 @@ void tFreeTypeFace::GetFaceNameList(std::vector<tjs_string> &dest)
  */
 void tFreeTypeFace::SetHeight(int height)
 {
+	if( HeightApplied && Height == height ) return;
+
 	Height = height;
+	GlyphMetricsCache = nullptr;
+	HeightApplied = true;
 	for( auto face = Faces.begin(); face != Faces.end(); face++ ) {
 		FT_Error err = FT_Set_Pixel_Sizes( (*face)->FTFace, 0, Height );
-		if(err)
-		{
-			// TODO: Error ハンドリング
-		}
+		if( err ) HeightApplied = false;
 	}
 }
 //---------------------------------------------------------------------------
@@ -1308,20 +1348,20 @@ tjs_int tFreeTypeFace::LoadGlyphSlotFromCharcode(tjs_char code)
 
 void tFreeTypeFace::EnsureGlyphMetricsCache(tjs_char code)
 {
-	GlyphMetricsPageTable **CurrentGlyphMetricsCache = GlyphMetricsCacheForHeight.Find(Height);
-	if (CurrentGlyphMetricsCache == NULL)
+	if (!GlyphMetricsCache)
 	{
-		auto fresh = std::make_unique<GlyphMetricsPageTable>();
-		GlyphMetricsCacheForHeight.Add(Height, fresh.get());
-		GlyphMetricsCache = fresh.release();
-	}
-	else
-	{
-		GlyphMetricsCache = *CurrentGlyphMetricsCache;
+		if (auto *cached = GlyphMetricsCacheForHeight.Find(Height)) {
+			GlyphMetricsCache = *cached;
+		} else {
+			auto fresh = std::make_unique<GlyphMetricsPageTable>();
+			GlyphMetricsCacheForHeight.Add(Height, fresh.get());
+			GlyphMetricsCache = fresh.release();
+		}
 	}
 
 	if ((*GlyphMetricsCache)[code].index == -1024)
 	{
+		KrkrNSPerfScope perf(KrkrNSPerfOp::FontGlyphCacheMiss);
 		tjs_int index = LoadGlyphSlotFromCharcode(code);
 		if( index < 0 ) return;
 		FT_Face face = Faces[index]->FTFace;

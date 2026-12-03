@@ -7,6 +7,10 @@
 #include <vector>
 #include "emotefile.h"
 #include "emoterunner.h"
+#include "EmoteHalfRateState.h"
+#if defined(__SWITCH__)
+#include "EmoteMotionBench.h"
+#endif
 
 #include "LayerIntf.h"
 #include "TVPCompositor.h" // krkrsdl3::iTVPRenderBackend
@@ -285,7 +289,7 @@ private:
     int progressLogCount = 0;
     // transform
     void updateTransMat();
-    void ResetDrawArea(tjs_int width, tjs_int height);
+    void ResetDrawArea(tjs_int width, tjs_int height, bool needOwnedTarget);
     // KRKR-ns redundant-frame guard.  The caller drives progress() every frame and
     // progress() flips _pipoVal so draw() runs even while a finite motion sits
     // clamped on its last frame.  When the animation clock, the active motion, the
@@ -294,6 +298,10 @@ private:
     // the layer keeps its previous content.  A forced repaint every
     // kDrawSkipRefresh frames bounds any drift.
     bool ShouldSkipRedundantDraw(void* target, void* maskTarget, tjs_int width, tjs_int height);
+    EmoteHalfRateState halfRateState;
+#if defined(__SWITCH__)
+    EmoteMotionBench* motionBench = nullptr;
+#endif
     uint64_t drawSkipSignature = 0;
     bool drawSkipHasSignature = false;
     void* drawSkipTarget = nullptr;

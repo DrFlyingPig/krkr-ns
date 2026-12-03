@@ -8,6 +8,11 @@
 #include "KrkrNSPerf.h"
 #include "tjsArray.h"
 #include "tjsDictionary.h"
+#ifdef __SWITCH__
+#include "SharedMemoryStream.h"
+#include "XP3Archive.h"
+#include <arm_neon.h>
+#endif
 
 #include "xp3filter.h"
 
@@ -15,6 +20,7 @@
 
 #include <sstream>
 #include <algorithm>
+#include <unordered_set>
 
 struct EMoteCTX
 {
@@ -1503,6 +1509,7 @@ void emoteicon::ensureLoad()
                    this, width, height, pixel, compress.c_str());
         // 基本创建
         int datasize = width * height * 4;
+        KrkrNSPerfScope perfDecode(KrkrNSPerfOp::EmoteDecodeIcon, datasize);
         if (data == nullptr)
             data = new uint8_t[datasize];
         std::memset(data, 0, datasize);
@@ -1514,12 +1521,19 @@ void emoteicon::ensureLoad()
         // 抽象后所有后端统一，行为一致）
         if (_filePtr->colorType == 0)
         {
-            for (size_t i = 0; i < (size_t)width * height; i++)
+            const size_t pixelCount = static_cast<size_t>(datasize) / 4;
+            size_t pixel = 0;
+#ifdef __SWITCH__
+            const uint8x16_t swapRedBlue = {
+                2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
+            for (; pixel + 4 <= pixelCount; pixel += 4)
             {
-                uint8_t tmp = data[4 * i];
-                data[4 * i] = data[4 * i + 2];
-                data[4 * i + 2] = tmp;
+                auto* colors = data + 4 * pixel;
+                vst1q_u8(colors, vqtbl1q_u8(vld1q_u8(colors), swapRedBlue));
             }
+#endif
+            for (; pixel < pixelCount; ++pixel)
+                std::swap(data[4 * pixel], data[4 * pixel + 2]);
         }
         else if (_filePtr->colorType != 1)
         {
@@ -1541,19 +1555,7 @@ void emoteicon::ensureLoad()
             // the logical icon payload, not summed CPU/GPU transfer traffic.
             KrkrNSPerfScope perfTextureInit(KrkrNSPerfOp::GpuTextureInit,
                 static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4);
-            texture = renderer->CreateTexture(width, height);
-            if (texture)
-            {
-                try
-                {
-                    renderer->UpdateTexture(texture, data, width, height, width * 4);
-                }
-                catch (...)
-                {
-                    renderer->DestroyTexture(texture);
-                    throw;
-                }
-            }
+            texture = renderer->CreateTextureWithPixels(width, height, data, width * 4);
         }
         if (texture)
         {
@@ -1649,14 +1651,35 @@ void emotefile::setFun(tTJSVariantClosure decryptClo)
 }
 bool emotefile::load(const ttstr& filePath)
 {
-    if (filePtr != NULL)
-        delete filePtr;
+    KrkrNSPerfScope perf(KrkrNSPerfOp::EmoteFileLoad);
+    delete filePtr;
+    filePtr = nullptr;
     filePtr = TVPCreateStream(filePath);
     if (!filePtr)
         return false;
     const size_t readSize = filePtr->GetSize();
     if (readSize < 9)
         return false;
+    perf.Bytes(readSize);
+
+    bool sharedArchiveBytes = false;
+#ifdef __SWITCH__
+    // A filter-free XP3 entry can expose its decompressed bytes directly.
+    if (_seed <= 0 && !_decryptClo.Object)
+    {
+        if (auto* archive = dynamic_cast<tTVPXP3ArchiveStream*>(filePtr))
+        {
+            auto bytes = archive->ShareUnfilteredCompressedEntry();
+            if (bytes.owner)
+            {
+                auto* stream = new tTVPSharedMemoryStream(std::move(bytes));
+                delete filePtr;
+                filePtr = stream;
+                sharedArchiveBytes = true;
+            }
+        }
+    }
+#endif
 
     // Decompress MDF
     char sign[5];
@@ -1695,7 +1718,7 @@ bool emotefile::load(const ttstr& filePath)
             delete filePtr;
             filePtr = _stream;
         }
-        else // 使用memory防止xp3filter解密所带来的性能下降，不过内存可能得遭罪了
+        else if (!sharedArchiveBytes)
         {
             tTVPMemoryStream* _stream = new tTVPMemoryStream(nullptr, filePtr->GetSize());
             filePtr->SetPosition(0);
@@ -1891,9 +1914,23 @@ bool emotefile::load(const ttstr& filePath)
 }
 tTJSVariant emotefile::root()
 {
-    return readAllObjs("root", _header.offsetEntries);
+    KrkrNSPerfScope perf(KrkrNSPerfOp::EmoteScriptRoot);
+    // Most graph nodes reuse the same property names. Decode each name once
+    // and let the dictionary symbols retain the TJS string they use.
+    std::vector<std::optional<ttstr>> propertyNames;
+    propertyNames.reserve(namesCache.size());
+    tjs_string utf16;
+    for (const auto& name : namesCache)
+    {
+        if (TVPUtf8ToUtf16(utf16, name))
+            propertyNames.emplace_back(std::in_place, utf16);
+        else
+            propertyNames.emplace_back(std::nullopt);
+    }
+    return readAllObjs(_header.offsetEntries, propertyNames);
 }
-tTJSVariant emotefile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
+tTJSVariant emotefile::readAllObjs(tjs_uint32 _objOffset,
+                                  const std::vector<std::optional<ttstr>>& propertyNames)
 {
     filePtr->SetPosition(_objOffset);
     auto typeByte = filePtr->ReadI8LE();
@@ -1991,6 +2028,8 @@ tTJSVariant emotefile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
             PSB::parsePSBArray(&tmp, typeByte - static_cast<tjs_int8>(PSB::PSBObjType::ArrayN1) + 1,
                                filePtr);
             iTJSDispatch2* array = TJSCreateArrayObject();
+            tTJSVariant result(array, array);
+            array->Release();
             for (auto i : tmp)
             {
                 tTJSVariant tmp(static_cast<tjs_int32>(i));
@@ -1998,8 +2037,6 @@ tTJSVariant emotefile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
                 static tjs_uint addHint = 0;
                 array->FuncCall(0, TJS_W("add"), &addHint, nullptr, 1, args, array);
             }
-            tTJSVariant result(array, array);
-            array->Release();
             return result;
         }
         case PSB::PSBObjType::StringN1:
@@ -2049,15 +2086,15 @@ tTJSVariant emotefile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
             tjs_uint32 _tmpOffset = this->readListInfo(&_objsOffset);
 
             iTJSDispatch2* array = TJSCreateArrayObject();
+            tTJSVariant result(array, array);
+            array->Release();
             for (auto _offset : _objsOffset)
             {
-                tTJSVariant obj = readAllObjs(ttstr(), _tmpOffset + _offset);
+                tTJSVariant obj = readAllObjs(_tmpOffset + _offset, propertyNames);
                 tTJSVariant* args[] = {&obj};
                 static tjs_uint addHint = 0;
                 array->FuncCall(0, TJS_W("add"), &addHint, nullptr, 1, args, array);
             }
-            tTJSVariant result(array, array);
-            array->Release();
             return result;
         }
         case PSB::PSBObjType::Objects:
@@ -2076,17 +2113,19 @@ tTJSVariant emotefile::readAllObjs(const ttstr& key, tjs_uint32 _objOffset)
             }
 
             iTJSDispatch2* dsp = TJSCreateDictionaryObject();
-            for (tjs_int i = 0; i < _objsNamesIdx.size(); i++)
-            {
-                tjs_string keyName16;
-                if (!TVPUtf8ToUtf16(keyName16, namesCache.at(_objsNamesIdx.at(i))))
-                    continue;
-                ttstr keyName(keyName16);
-                tTJSVariant obj = readAllObjs(keyName, _tmpOffset + _objsOffset.at(i));
-                dsp->PropSet(TJS_MEMBERENSURE, keyName.c_str(), nullptr, &obj, dsp);
-            }
             tTJSVariant result(dsp, dsp);
             dsp->Release();
+            for (size_t i = 0; i < _objsNamesIdx.size(); ++i)
+            {
+                const auto& name = propertyNames.at(_objsNamesIdx[i]);
+                if (!name)
+                    continue;
+                tTJSVariant obj = readAllObjs(_tmpOffset + _objsOffset.at(i), propertyNames);
+                if (auto* key = name->AsVariantStringNoAddRef())
+                    dsp->PropSetByVS(TJS_MEMBERENSURE, key, &obj, dsp);
+                else
+                    dsp->PropSet(TJS_MEMBERENSURE, name->c_str(), nullptr, &obj, dsp);
+            }
             return result;
         }
         default:
@@ -2437,6 +2476,7 @@ void emotefile::ReadAllData(uint8_t* output, uint32_t outputlen)
 }
 bool emotefile::GenerateAniTree()
 {
+    KrkrNSPerfScope perf(KrkrNSPerfOp::EmoteBuildTree);
     // baseObj
     std::map<std::string, uint32_t> _rootData;
     parseObject(_rootData, _header.offsetEntries);
@@ -2498,35 +2538,34 @@ bool emotefile::GenerateAniTree()
     parseReal(_stereovisionProfile.fov, _tmpMap["fov"]);
     parseReal(_stereovisionProfile.len_disp, _tmpMap["len_disp"]);
 
-    // getLastSyncTime
-    for (auto _objTmp : _objects)
+    // A frame can reference the same motion many times. Scan each reachable
+    // motion once per root to compute the maximum frame time.
+    std::vector<emotemotion*> pending;
+    std::unordered_set<emotemotion*> visited;
+    for (const auto& object : _objects)
     {
-        for (auto _tmpMtn : _objTmp.second->motion)
+        for (const auto& motion : object.second->motion)
         {
-            if (_tmpMtn.second->isParameterize) continue;
-            std::vector<emotenode*> _stack(_tmpMtn.second->nodeList.begin(),
-                                           _tmpMtn.second->nodeList.end());
-            while (!_stack.empty())
+            auto* root = motion.second;
+            if (root->isParameterize)
+                continue;
+            visited.clear();
+            pending.push_back(root);
+            while (!pending.empty())
             {
-                emotenode* _current = _stack.back();
-                _stack.pop_back();
-
-                for (auto frameTmp : _current->frameList)
+                auto* current = pending.back();
+                pending.pop_back();
+                for (const auto* node : current->nodeList)
                 {
-                    if (frameTmp != nullptr && frameTmp->hasContent)
+                    for (const auto* frame : node->frameList)
                     {
-                        if (!_current->isParameterize && frameTmp->time > _tmpMtn.second->syncTime)
-                            _tmpMtn.second->syncTime = frameTmp->time;
-
-                        emotemotion* _emot = findmotionByName(frameTmp->src);
-                        if (_emot != nullptr)
-                        {
-                            for (auto it = _emot->nodeList.begin(); it != _emot->nodeList.end();
-                                 ++it)
-                            {
-                                _stack.push_back(*it);
-                            }
-                        }
+                        if (!frame || !frame->hasContent)
+                            continue;
+                        if (!node->isParameterize && frame->time > root->syncTime)
+                            root->syncTime = frame->time;
+                        auto* child = findmotionByName(frame->src);
+                        if (child && child != root && visited.insert(child).second)
+                            pending.push_back(child);
                     }
                 }
             }
@@ -2635,6 +2674,10 @@ emoteicon* emotefile::findsourceByName(const std::string& name)
 }
 emotemotion* emotefile::findmotionByName(const std::string& name)
 {
+    const char* path = name.c_str();
+    if (std::strncmp(path, "motion", 6) != 0 || (path[6] != '/' && path[6] != '\0'))
+        return nullptr;
+
     std::istringstream iss(name);
     std::string token, token1, token2;
 

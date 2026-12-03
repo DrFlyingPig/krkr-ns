@@ -63,6 +63,10 @@ public:
 };
 //---------------------------------------------------------------------------
 extern tTVPSimpleImageProvider TVPSimpleImageProvider;
+
+// Private marker for handlers whose Process() depends on the current tick
+// and source pixels. An output rectangle can be retried during fallback.
+class tTVPRepeatableDivisibleTransHandler : public iTVPDivisibleTransHandler {};
 //---------------------------------------------------------------------------
 
 //---------------------------------------------------------------------------

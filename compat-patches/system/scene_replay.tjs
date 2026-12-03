@@ -1,0 +1,83 @@
+// Bound the work in one timer event when the game skips to the next scene.
+class KrkrNSSceneReplay {
+    var window, conductor, originalTag, handler, copyHandler;
+    var tags, started, mode;
+
+    function KrkrNSSceneReplay(owner) {
+        window = owner;
+        conductor = window.mainConductor;
+        handler = onTag incontextof this;
+        copyHandler = copyScenePlayTag incontextof this;
+        window.addHook("onSkipToStop", begin incontextof this);
+        window.addHook("onCancelSkip", end incontextof this);
+    }
+
+    function skippingScene() {
+        return window.skipMode === mode &&
+            window.skipStopMode == 1 && window.skipNoDisp == 1 &&
+            window.conductor === conductor;
+    }
+
+    function begin(allskip, noDisplay) {
+        if (noDisplay && window.skipStopMode == 1 &&
+            window.conductor === conductor && originalTag === void) {
+            // The conductor runs start.ks while the world player owns the
+            // actual chapter storage.
+            if (typeof(global.world_object) == "Object" && isvalid world_object &&
+                typeof(world_object.player) == "Object" && isvalid world_object.player)
+                window.__krkrnsWarmNextSceneImage(world_object.player.curStorage);
+            originalTag = conductor.onTag;
+            if (typeof(conductor.copyTag) == "undefined" && typeof(global.copyTag) == "Object")
+                conductor.copyTag = copyHandler;
+            mode = window.skipMode;
+            tags = 0;
+            started = System.getTickCount();
+            conductor.onTag = handler;
+        }
+        return 0;
+    }
+
+    function end() {
+        if (originalTag !== void) {
+            if (conductor.onTag === handler) conductor.onTag = originalTag;
+            if (typeof(conductor.copyTag) != "undefined" && conductor.copyTag === copyHandler)
+                delete conductor.copyTag;
+            originalTag = void;
+        }
+        return 0;
+    }
+
+    function copyScenePlayTag(name, first, second) {
+        // The replay enqueues thousands of empty sceneplay tags. Every tag
+        // still has its own dictionary and the original writable taglist.
+        if (name === "sceneplay" && first === void && second === void)
+            return %[tagname: "sceneplay", taglist: ["tagname"]];
+        return global.copyTag(name, first, second);
+    }
+
+    function onTag(tag) {
+        var previous = originalTag;
+        var result = previous(tag);
+        if (originalTag === void) return result;
+        if (result === 0 && (++tags & 15)) return result;
+        if (!skippingScene()) {
+            end();
+            return result;
+        }
+        var now = System.getTickCount();
+        if (result !== 0) {
+            started = now;
+            return result;
+        }
+        if (now - started < 60) return result;
+        started = now;
+        // KAG's own at-idle continuation. The completed tag stays consumed.
+        return -4;
+    }
+}
+
+if (typeof(global.__krkrnsSceneReplay) == "undefined" && typeof(global.kag) == "Object" && isvalid kag &&
+    typeof(kag.mainConductor) == "Object" && typeof(kag.mainConductor.onTag) == "Object" &&
+    typeof(kag.addHook) == "Object") {
+    global.__krkrnsSceneReplay = new KrkrNSSceneReplay(kag);
+}

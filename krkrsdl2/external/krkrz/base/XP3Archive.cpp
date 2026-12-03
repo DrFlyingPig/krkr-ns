@@ -19,6 +19,16 @@
 #include "EventIntf.h"
 #include "UtilStreams.h"
 #include "SysInitIntf.h"
+#ifdef __SWITCH__
+#include "CharacterSet.h"
+#include "KrkrNSPaths.h"
+#include "SharedByteView.h"
+#include <SDL_thread.h>
+#include <chrono>
+#include <cstdio>
+#include <limits>
+#include <utility>
+#endif
 
 #ifdef ANDROID
 #endif
@@ -33,6 +43,12 @@
 #include "libdeflate.h"
 
 bool TVPAllowExtractProtectedStorage = true;
+
+#ifdef __SWITCH__
+// A mount can replace an archive while keeping its normalized path. Segment
+// cache compaction alone does not replace the archive or change its contents.
+static std::atomic<std::uint64_t> TVPXP3ContentGeneration{1};
+#endif
 
 // KRKR-ns: XP3 index blocks and compressed segments are one-shot zlib streams.
 // libdeflate decodes those several times faster than zlib's streaming
@@ -377,6 +393,9 @@ tTVPXP3Archive::tTVPXP3Archive(const ttstr & name) : tTVPArchive(name)
 {
 	Name = name;
 	Count = 0;
+#ifdef __SWITCH__
+	ContentGeneration = TVPXP3ContentGeneration.fetch_add(1, std::memory_order_relaxed);
+#endif
 
 	tjs_uint64 offset = 0;
 
@@ -788,29 +807,24 @@ public:
 	void SetData(unsigned long outsize, tTJSBinaryStream *instream,
 		unsigned long insize)
 	{
-		// uncompress data
-		tjs_uint8 * indata = new tjs_uint8 [insize];
-		try
-		{
-			instream->Read(indata, insize);
+		std::unique_ptr<tjs_uint8[]> indata(new tjs_uint8[insize]);
+		instream->Read(indata.get(), insize);
+		if (!SetCompressedData(outsize, indata.get(), insize))
+			TVPThrowExceptionMessage(TVPUncompressionFailed);
+	}
 
-			Data = new tjs_uint8 [outsize];
-			unsigned long destlen = outsize;
-			KrkrNSPerfScope perfInflate(KrkrNSPerfOp::Inflate, outsize);
-			int result = TVPXP3ZlibDecompress( (unsigned char*)Data, &outsize,
-				(unsigned char*)indata, insize);
-			perfInflate.Bytes(outsize);
-			perfInflate.Finish();
-			if(result != Z_OK || destlen != outsize)
-				TVPThrowExceptionMessage(TVPUncompressionFailed);
-			Size = outsize;
-		}
-		catch(...)
-		{
-			delete [] indata;
-			throw;
-		}
-		delete [] indata;
+	bool SetCompressedData(unsigned long outsize, const tjs_uint8 *indata,
+		unsigned long insize)
+	{
+		Data = new tjs_uint8[outsize];
+		unsigned long actual = outsize;
+		KrkrNSPerfScope perfInflate(KrkrNSPerfOp::Inflate, outsize);
+		const int result = TVPXP3ZlibDecompress(Data, &actual, indata, insize);
+		perfInflate.Bytes(actual);
+		perfInflate.Finish();
+		if (result != Z_OK || actual != outsize) return false;
+		Size = actual;
+		return true;
 	}
 
 	const tjs_uint8 * GetData() const { return Data; }
@@ -835,6 +849,9 @@ static tTVPSegmentCache TVPSegmentCache;
 static tjs_uint TVPSegmentCacheTotalBytes = 0;
 
 static tTJSCriticalSection TVPSegmentCacheCS;
+#ifdef __SWITCH__
+static std::uint64_t TVPSharedEntryGeneration = 0;
+#endif
 //---------------------------------------------------------------------------
 // Caller holds TVPSegmentCacheCS.
 static void TVPCheckSegmentCacheLimitLocked()
@@ -884,6 +901,9 @@ void TVPClearXP3SegmentCache()
 
 	TVPSegmentCache.Clear();
 	TVPSegmentCacheTotalBytes = 0;
+#ifdef __SWITCH__
+	++TVPSharedEntryGeneration;
+#endif
 }
 //---------------------------------------------------------------------------
 struct tTVPClearSegmentCacheCallback : public tTVPCompactEventCallbackIntf
@@ -942,6 +962,139 @@ static void TVPPushToSegmentCache(const tTVPSegmentCacheSearchData &sdata, tjs_u
 
 
 
+#ifdef __SWITCH__
+namespace
+{
+using Bgm27Clock = std::chrono::steady_clock;
+constexpr tjs_uint Bgm27PackedSize = 4539734;
+constexpr tjs_uint Bgm27DecodedSize = 4540587;
+
+struct Bgm27SegmentSource
+{
+	std::uint64_t Generation;
+	tjs_uint64 Start;
+	tjs_int Member;
+	tjs_uint32 Hash;
+
+	bool operator==(const Bgm27SegmentSource &rhs) const
+	{
+		return Generation == rhs.Generation && Start == rhs.Start &&
+			Member == rhs.Member && Hash == rhs.Hash;
+	}
+};
+
+double Bgm27Ms(Bgm27Clock::duration elapsed)
+{
+	return std::chrono::duration<double, std::milli>(elapsed).count();
+}
+
+bool Bgm27PreparationEnabled()
+{
+	static const bool enabled = [] {
+		FILE *marker = std::fopen(KRKRNS_BASE_A "/bgm27-segment-prepare.txt", "rb");
+		if (!marker) return false;
+		std::fclose(marker);
+		return true;
+	}();
+	return enabled;
+}
+
+struct Bgm27PreparationJob
+{
+	enum class Status { Pending, Ready, Rejected };
+	const Bgm27SegmentSource Source;
+	const std::string Path;
+	std::unique_ptr<tjs_uint8[]> Packed;
+	tTVPSegmentData *Decoded = nullptr;
+	double ReadMs = 0;
+	double InflateMs = 0;
+	Bgm27Clock::time_point ReadyAt{};
+	std::atomic<Status> State{Status::Pending};
+	mutable std::atomic<bool> Confirmed{false};
+
+	Bgm27PreparationJob(Bgm27SegmentSource source, std::string path)
+		: Source(source), Path(std::move(path)) {}
+	~Bgm27PreparationJob() { if (Decoded) Decoded->Release(); }
+
+	bool ReadAndInflate()
+	{
+		Packed.reset(new tjs_uint8[Bgm27PackedSize]);
+		const auto start = Bgm27Clock::now();
+		std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(Path.c_str(), "rb"), std::fclose);
+		if (!file || ::fseeko(file.get(), static_cast<off_t>(Source.Start), SEEK_SET) != 0 ||
+			std::fread(Packed.get(), 1, Bgm27PackedSize, file.get()) != Bgm27PackedSize)
+			return false;
+		const auto loaded = Bgm27Clock::now();
+		ReadMs = Bgm27Ms(loaded - start);
+		Decoded = new tTVPSegmentData;
+		const bool ok = Decoded->SetCompressedData(Bgm27DecodedSize, Packed.get(), Bgm27PackedSize);
+		InflateMs = Bgm27Ms(Bgm27Clock::now() - loaded);
+		return ok;
+	}
+
+	static int SDLCALL Run(void *context) noexcept
+	{
+		auto &job = *static_cast<Bgm27PreparationJob *>(context);
+		SDL_SetThreadPriority(SDL_THREAD_PRIORITY_LOW);
+		bool ok = false;
+		try { ok = job.ReadAndInflate(); } catch (...) {}
+		if (!ok)
+		{
+			job.Packed.reset();
+			if (job.Decoded) std::exchange(job.Decoded, nullptr)->Release();
+		}
+		else job.ReadyAt = Bgm27Clock::now();
+		job.State.store(ok ? Status::Ready : Status::Rejected, std::memory_order_release);
+		KRKRNS_LOG("[bgm27-segment-prepare] %s archive=%s member=bgm27.opus generation=%llu member-index=%d start=%llu packed=%u decoded=%u resident=%u read-ms=%.3f inflate-ms=%.3f",
+			ok ? "ready" : "rejected", job.Path.c_str(),
+			static_cast<unsigned long long>(job.Source.Generation), job.Source.Member,
+			static_cast<unsigned long long>(job.Source.Start), Bgm27PackedSize, Bgm27DecodedSize,
+			ok ? Bgm27PackedSize + Bgm27DecodedSize : 0, job.ReadMs, job.InflateMs);
+		return 0;
+	}
+};
+
+struct Bgm27PreparationState
+{
+	std::mutex Mutex;
+	std::shared_ptr<Bgm27PreparationJob> Job;
+	SDL_Thread *Worker = nullptr;
+
+	~Bgm27PreparationState() { if (Worker) SDL_WaitThread(Worker, nullptr); }
+};
+
+Bgm27PreparationState &Bgm27Preparation()
+{
+	static Bgm27PreparationState state;
+	return state;
+}
+
+struct Bgm27CompactHook : public tTVPCompactEventCallbackIntf
+{
+	void TJS_INTF_METHOD OnCompact(tjs_int level) override
+	{
+		// Ordinary script compact does not invalidate the byte-checked member.
+		if (level >= TVP_COMPACT_LEVEL_CRITICAL) TVPClearBgm27SegmentPreparation();
+	}
+};
+Bgm27CompactHook Bgm27Compact;
+std::once_flag Bgm27CompactRegistered;
+}
+
+void TVPClearBgm27SegmentPreparation() noexcept
+{
+	auto &state = Bgm27Preparation();
+	std::shared_ptr<Bgm27PreparationJob> job;
+	SDL_Thread *worker;
+	{
+		std::lock_guard<std::mutex> lock(state.Mutex);
+		worker = std::exchange(state.Worker, nullptr);
+		job = std::move(state.Job);
+	}
+	if (worker) SDL_WaitThread(worker, nullptr);
+}
+#endif
+
 //---------------------------------------------------------------------------
 // tTVPXP3ArchiveStream : stream class for in-archive storage
 //---------------------------------------------------------------------------
@@ -974,6 +1127,182 @@ tTVPXP3ArchiveStream::~tTVPXP3ArchiveStream()
 	Owner->Release(); // unhook
 	if(SegmentData) SegmentData->Release();
 }
+#ifdef __SWITCH__
+KrkrSharedBytes tTVPXP3ArchiveStream::ShareUnfilteredCompressedEntry()
+{
+	if(TVPHasXP3ArchiveFilters() || Segments->size() != 1 ||
+		!CurSegment->IsCompressed || CurSegment->Offset != 0 ||
+		CurSegment->OrgSize != OrgSize || OrgSize == 0 ||
+		OrgSize > std::numeric_limits<tjs_uint>::max())
+		return {};
+
+	std::uint64_t generation;
+	{
+		tTJSCriticalSectionHolder lock(TVPSegmentCacheCS);
+		generation = TVPSharedEntryGeneration;
+		if(Owner->SharedEntryGeneration == generation &&
+			Owner->SharedEntryIndex == StorageIndex)
+		{
+			if(auto bytes = Owner->SharedEntry.lock())
+				return {bytes, bytes.get(), static_cast<size_t>(OrgSize)};
+		}
+	}
+
+	EnsureSegment();
+	auto *segment = SegmentData;
+	segment->AddRef();
+	std::shared_ptr<const tjs_uint8> bytes(segment->GetData(),
+		[segment](const tjs_uint8 *) { segment->Release(); });
+	{
+		tTJSCriticalSectionHolder lock(TVPSegmentCacheCS);
+		if(generation == TVPSharedEntryGeneration)
+		{
+			Owner->SharedEntry = bytes;
+			Owner->SharedEntryIndex = StorageIndex;
+			Owner->SharedEntryGeneration = generation;
+		}
+	}
+	return {bytes, bytes.get(), static_cast<size_t>(OrgSize)};
+}
+
+bool tTVPXP3ArchiveStream::IsBgm27Segment() const
+{
+	return Segments->size() == 1 && CurSegmentNum == 0 && CurSegment->IsCompressed &&
+		CurSegment->Offset == 0 && OrgSize == Bgm27DecodedSize &&
+		CurSegment->OrgSize == Bgm27DecodedSize && CurSegment->ArcSize == Bgm27PackedSize &&
+		static_cast<const tTVPXP3Archive *>(Owner)->GetName(StorageIndex) == TJS_W("bgm27.opus");
+}
+
+void tTVPXP3ArchiveStream::PrepareBgm27Segment()
+{
+	if (!IsBgm27Segment() ||
+		CurSegment->Start > static_cast<tjs_uint64>(std::numeric_limits<off_t>::max()) ||
+		CurSegment->OrgSize < TVPGetXP3SegmentCacheOneLimit())
+	{
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=segment-shape-or-cache-limit");
+		return;
+	}
+	if (TVPHasXP3ArchiveFilters())
+	{
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=filter");
+		return;
+	}
+
+	const auto local = TVPGetLocallyAccessibleName(Owner->GetName());
+	std::string path;
+	if (!TVPUtf16ToUtf8(path, local.AsStdString()))
+	{
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=local-path-encoding");
+		return;
+	}
+	// Match tTVPFileMedia::GetLocalName's fsdev normalization for real opens.
+	if (path.compare(0, 7, "/sdmc:/") == 0) path.erase(0, 1);
+	if (path.compare(0, 6, "sdmc:/") != 0)
+	{
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=local-path path=%s", path.c_str());
+		return;
+	}
+
+	std::call_once(Bgm27CompactRegistered, [] { TVPAddCompactEventHook(&Bgm27Compact); });
+	auto &state = Bgm27Preparation();
+	std::lock_guard<std::mutex> lock(state.Mutex);
+	if (state.Job) return;
+	const Bgm27SegmentSource source{Owner->ContentGeneration, CurSegment->Start, StorageIndex, GetFileHash()};
+	auto job = std::make_shared<Bgm27PreparationJob>(source, std::move(path));
+	state.Worker = SDL_CreateThread(Bgm27PreparationJob::Run, "bgm27-segment", job.get());
+	if (state.Worker)
+	{
+		state.Job = std::move(job);
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] scheduled archive=%s generation=%llu member-index=%d",
+			state.Job->Path.c_str(), static_cast<unsigned long long>(source.Generation), source.Member);
+	}
+	else KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] worker unavailable");
+}
+
+void TVPPrepareBgm27Segment() noexcept
+{
+	if (!Bgm27PreparationEnabled()) return;
+	if (TVPHasXP3ArchiveFilters())
+	{
+		KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=filter");
+		return;
+	}
+	try
+	{
+		// Ownership stays on this thread. The worker only receives a plain
+		// path and immutable segment coordinates, and opens its own file.
+		std::unique_ptr<tTJSBinaryStream> stream(TVPCreateStream(TJS_W("bgm27.opus"), TJS_BS_READ));
+		if (auto *archive = dynamic_cast<tTVPXP3ArchiveStream *>(stream.get()))
+			archive->PrepareBgm27Segment();
+		else KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=not-xp3");
+	}
+	catch (...) { KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] skipped reason=source-open-or-schedule-exception"); }
+}
+
+void tTVPXP3ArchiveStream::OpenBgm27Segment(bool trace)
+{
+	const Bgm27SegmentSource source{Owner->ContentGeneration, CurSegment->Start, StorageIndex, GetFileHash()};
+	const bool enabled = Bgm27PreparationEnabled();
+	std::shared_ptr<const Bgm27PreparationJob> job;
+	if (enabled && !TVPHasXP3ArchiveFilters())
+	{
+		auto &state = Bgm27Preparation();
+		std::lock_guard<std::mutex> lock(state.Mutex);
+		job = state.Job;
+	}
+
+	std::unique_ptr<tjs_uint8[]> packed(new tjs_uint8[Bgm27PackedSize]);
+	const auto start = trace ? Bgm27Clock::now() : Bgm27Clock::time_point{};
+	Stream->SetPosition(CurSegment->Start);
+	const bool full = Stream->Read(packed.get(), Bgm27PackedSize) == Bgm27PackedSize;
+	const auto loaded = trace ? Bgm27Clock::now() : start;
+	const char *match = enabled ? "unavailable" : "off";
+	if (job && full)
+	{
+		const auto status = job->State.load(std::memory_order_acquire);
+		if (!(job->Source == source)) match = "source-changed";
+		else if (status == Bgm27PreparationJob::Status::Pending) match = "pending";
+		else if (status == Bgm27PreparationJob::Status::Rejected) match = "rejected";
+		else if (!std::memcmp(job->Packed.get(), packed.get(), Bgm27PackedSize))
+		{
+			// Current virtual storage wins and its bytes are authoritative.
+			// Share only decoded data. Each XP3/Opus stream has its own cursor.
+			SegmentData = job->Decoded;
+			SegmentData->AddRef();
+			match = "hit";
+		}
+		else match = "bytes-changed";
+	}
+	const auto matched = trace ? Bgm27Clock::now() : loaded;
+	const bool reused = SegmentData != nullptr;
+	bool ok = reused;
+	if (!reused && full)
+	{
+		SegmentData = new tTVPSegmentData;
+		ok = SegmentData->SetCompressedData(Bgm27DecodedSize, packed.get(), Bgm27PackedSize);
+	}
+	const double inflate = trace && !reused ? Bgm27Ms(Bgm27Clock::now() - matched) : 0;
+	if (trace)
+	{
+		try
+		{
+			if (reused && job && !job->Confirmed.exchange(true, std::memory_order_relaxed))
+				KRKRNS_LOG_DEFERRED("[bgm27-segment-prepare] confirmed generation=%llu member-index=%d resident=%u worker-read-ms=%.3f worker-inflate-ms=%.3f ready-lead-ms=%.3f",
+					static_cast<unsigned long long>(source.Generation), source.Member,
+					Bgm27PackedSize + Bgm27DecodedSize, job->ReadMs, job->InflateMs,
+					Bgm27Ms(matched - job->ReadyAt));
+			std::string path;
+			TVPUtf16ToUtf8(path, Owner->GetName().AsStdString());
+			KRKRNS_LOG_DEFERRED("[bgm27-xp3-segment] archive=%s member=bgm27.opus generation=%llu member-index=%d start=%llu packed=%u decoded=%u match=%s read-ms=%.3f match-ms=%.3f inflate-ms=%.3f ok=%d",
+				path.c_str(), static_cast<unsigned long long>(source.Generation), source.Member,
+				static_cast<unsigned long long>(source.Start), Bgm27PackedSize, Bgm27DecodedSize, match,
+				Bgm27Ms(loaded - start), Bgm27Ms(matched - loaded), inflate, ok ? 1 : 0);
+		}
+		catch (...) {}
+	}
+	if (!ok) TVPThrowExceptionMessage(TVPUncompressionFailed);
+}
+#endif
 //---------------------------------------------------------------------------
 void tTVPXP3ArchiveStream::EnsureSegment()
 {
@@ -1002,10 +1331,19 @@ void tTVPXP3ArchiveStream::EnsureSegment()
 #endif
 		{
 			// too large to cache
-			Stream->SetPosition(CurSegment->Start);
-			SegmentData = new tTVPSegmentData;
-			SegmentData->SetData((tjs_uint)CurSegment->OrgSize,
-				Stream, (tjs_uint)CurSegment->ArcSize);
+#ifdef __SWITCH__
+			const bool bgm27 = IsBgm27Segment();
+			const bool traceBgm27 = bgm27 && krkrsdl2_perf_enabled();
+			if (bgm27 && (traceBgm27 || Bgm27PreparationEnabled()))
+				OpenBgm27Segment(traceBgm27);
+			else
+#endif
+			{
+				Stream->SetPosition(CurSegment->Start);
+				SegmentData = new tTVPSegmentData;
+				SegmentData->SetData((tjs_uint)CurSegment->OrgSize,
+					Stream, (tjs_uint)CurSegment->ArcSize);
+			}
 		}
 		else
 		{

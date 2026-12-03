@@ -1033,6 +1033,14 @@ FAUDIOAPI uint32_t FAudioSourceVoice_Stop(
 	uint32_t OperationSet
 );
 
+#ifdef __SWITCH__
+/* Pause or resume a source between SDL mixer callbacks, preserving its queue. */
+FAUDIOAPI uint32_t FAudioSourceVoice_SetPausedEXT(
+	FAudioSourceVoice *voice,
+	uint8_t paused
+);
+#endif
+
 /* Submits a block of wavedata for the source to process.
  *
  * pBuffer:	See FAudioBuffer for details.

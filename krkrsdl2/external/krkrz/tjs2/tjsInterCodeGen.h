@@ -289,6 +289,13 @@ private:
 	tjs_int32 * CodeArea;
 	tjs_int CodeAreaCapa;
 	tjs_int CodeAreaSize;
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+	enum class SavePointRole : unsigned char { None, GoToPoint, GetLine, Play };
+	SavePointRole SenrenSavePointRole = SavePointRole::None;
+	bool FindSenrenLineBinding(iTJSDispatch2 *owner, tTJSVariant &rows, tTJSVariant &method) noexcept;
+	bool TryAdvanceSenrenSavePoint(tTJSVariant *ra, tTJSVariant &selectedRows,
+		tTJSVariant &selectedMethod) noexcept;
+#endif
 
 	tTJSVariant ** _DataArea;
 	tjs_int _DataAreaSize;
@@ -417,6 +424,13 @@ public:
 	void Commit();
 
 	tjs_uint GetCodeSize() const { return CodeAreaSize; }
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+	void MarkSenrenSavePointRole(bool getLine)
+	{
+		SenrenSavePointRole = getLine ? SavePointRole::GetLine : SavePointRole::GoToPoint;
+	}
+	void MarkSenrenSavePointPlay() { SenrenSavePointRole = SavePointRole::Play; }
+#endif
 	tjs_uint GetDataSize() const { return DataAreaSize; }
 
 	tjs_int CodePosToSrcPos(tjs_int codepos) const;

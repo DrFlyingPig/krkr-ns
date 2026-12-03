@@ -614,11 +614,14 @@ private:
 		// Adds member to the new hash space, used in RebuildHash
 
 	void RebuildHash(); // rebuild hash table
+	void RebuildHashOnNamedRead(bool accessPendingItems);
+	void RebuildHashStorage(tjs_int requestcount, bool accessPendingItems);
 
 	bool DeleteByName(const tjs_char * name, tjs_uint32 *hint);
 		// Deletes Name
 
 	void DeleteAllMembers(void);
+	void DeleteNamedMembers();
 		// Deletes all members
 	void _DeleteAllMembers(void);
 		// Deletes all members ( not to use std::vector )
@@ -711,6 +714,19 @@ public:
 		delete [] oldEmpty;
 		return true;
 	}
+
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+	// Candidate for plain, known script objects. Do not invoke TJS properties,
+	// missing handlers or lazy materialization while choosing a hint.
+	bool TryGetStoredSavePointMember(const tjs_char *name, tTJSVariant &value)
+	{
+		if (IsInvalidated || !Symbols) return false;
+		const auto *member = Find(name, nullptr);
+		if (!member) return false;
+		value = *reinterpret_cast<const tTJSVariant *>(&member->Value);
+		return true;
+	}
+#endif
 
 	// Raw, chain-first iteration for the typed native member copier. Property
 	// access remains in EnumMembers; callers here only copy stored values.

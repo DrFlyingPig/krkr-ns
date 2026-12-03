@@ -20,6 +20,7 @@ extern void krkrsdl2_log_poll();
 extern void krkrsdl2_log_batch_begin();
 extern void krkrsdl2_log_batch_end();
 extern void krkrsdl2_log_flush();
+extern bool krkrsdl2_cursor_trace_enabled();
 extern void krkrsdl2_set_stage(const char *stage);
 extern void krkrsdl2_set_stage_thread_name(const char *name);
 extern void krkrsdl2_log_stage_table();
@@ -46,6 +47,7 @@ public:
 #define KRKRNS_THREAD_NAME(name)
 #define KRKRNS_STAGE(msg)
 class KrkrNSLogBatch {};
+inline constexpr bool krkrsdl2_cursor_trace_enabled() { return false; }
 #endif
 
 #endif // KRKRNS_LOG_H

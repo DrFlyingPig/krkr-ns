@@ -24,6 +24,7 @@
 #include "tjsCommHead.h"
 #include "KrkrNSSlowOperation.h"
 #include "KrkrNSLog.h"
+#include "KrkrNSPerf.h"
 #include <string>
 #include <vector>
 
@@ -62,6 +63,35 @@
 #include "Application.h"
 
 #ifdef __SWITCH__
+namespace
+{
+struct tTVPSettingsTextCallback
+{
+	tTJSVariant Callback;
+	unsigned Reused = 0;
+};
+
+thread_local tTVPSettingsTextCallback *SettingsTextCallback = nullptr;
+}
+
+tjs_error TVPCallSettingsLayout(const tTJSVariantClosure &load,
+	tTJSVariant *result, tTJSVariant **tag)
+{
+	KrkrNSLogBatch logBatch;
+	tTVPSettingsTextCallback cache;
+	struct RestoreCache
+	{
+		tTVPSettingsTextCallback *previous = SettingsTextCallback;
+		~RestoreCache() { SettingsTextCallback = previous; }
+	} restore;
+	SettingsTextCallback = &cache;
+
+	auto status = load.FuncCall(0, nullptr, nullptr, result, 1, tag, nullptr);
+	if (cache.Reused && krkrsdl2_perf_enabled())
+		KRKRNS_LOG_DEFERRED("[settings-layout] text callback reused=%u", cache.Reused);
+	return status;
+}
+
 // UTF-8 view of a ttstr (which is UTF-16) for the SD log, truncated to maxlen
 // characters.  Diagnostics only: the log is plain UTF-8 text.
 static std::string krkrns_utf8_of(const ttstr &s, tjs_uint maxlen)
@@ -2134,7 +2164,8 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/eval)
 					utf8 += static_cast<char>(0x80 | (ch & 0x3F));
 				}
 			}
-			KRKRNS_LOG("[eval] %s", utf8.c_str());
+			if (SettingsTextCallback) KRKRNS_LOG_DEFERRED("[eval] %s", utf8.c_str());
+			else KRKRNS_LOG("[eval] %s", utf8.c_str());
 		}
 
 		// KRKR-ns: runaway-script guard.  A menu page can spin thousands of
@@ -2236,8 +2267,19 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/eval)
 #ifdef __SWITCH__
 		try
 		{
-			TVPScriptEngine->EvalExpression(content, result, context,
-				&name, lineofs);
+			// The option loader rebinds this generated function before every
+			// call. Reuse its code while evaluating the callback in the
+			// caller's current layer context each time.
+			auto *scope = SettingsTextCallback;
+			const bool reuse = scope && result && numparams == 1 &&
+				content == TJS_W("function() { return \".DrawGenericPreferenceText\"!; }");
+			if (reuse && scope->Callback.Type() == tvtObject) {
+				*result = scope->Callback;
+				++scope->Reused;
+			} else {
+				TVPScriptEngine->EvalExpression(content, result, context, &name, lineofs);
+				if (reuse && result->Type() == tvtObject) scope->Callback = *result;
+			}
 			if (result && result->Type() != tvtVoid && logThisEval)
 			{
 				// KRKR-ns: startup control flow branches on eval results
@@ -2260,11 +2302,13 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/eval)
 						utf8r += static_cast<char>(0x80 | (ch & 0x3F));
 					}
 				}
-				KRKRNS_LOG("[eval] result: %s", utf8r.c_str());
+				if (scope) KRKRNS_LOG_DEFERRED("[eval] result: %s", utf8r.c_str());
+				else KRKRNS_LOG("[eval] result: %s", utf8r.c_str());
 			}
 			else if (logThisEval)
 			{
-				KRKRNS_LOG("[eval] result: <void>");
+				if (scope) KRKRNS_LOG_DEFERRED("[eval] result: <void>");
+				else KRKRNS_LOG("[eval] result: <void>");
 			}
 		}
 		catch (eTJSScriptException &e)

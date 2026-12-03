@@ -118,6 +118,12 @@ public:
 	virtual void AbortStream() override
 	{
 	}
+#ifdef __SWITCH__
+	virtual bool SetStreamPaused(bool) override
+	{
+		return true;
+	}
+#endif
 
 	virtual void SetVolume(tjs_int vol) override
 	{

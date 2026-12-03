@@ -12,6 +12,13 @@
 #include <string>
 #include "KAGParser.h"
 #include "EventIntf.h"
+#ifdef __SWITCH__
+#include "ScriptMgnIntf.h"
+#include "StorageIntf.h"
+#if defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+#include "PsbFilePlugin.h"
+#endif
+#endif
 namespace TJS { ttstr TJSMapGlobalStringMap(const ttstr & string); }
 
 //---------------------------------------------------------------------------
@@ -85,6 +92,99 @@ void tTVPScenarioCacheItem::Release()
 	else
 		RefCount --;
 }
+//---------------------------------------------------------------------------
+#ifdef __SWITCH__
+static tTVPScenarioCacheItem::tLine *FindScenarioTag(tTVPScenarioCacheItem::tLine *lines,
+	tjs_int count, const tjs_char *label, const tjs_char *tag)
+{
+	for (tjs_int i = 0; i < count; ++i)
+	{
+		if (TJS_strcmp(lines[i].Start, label) != 0) continue;
+		for (++i; i < count && lines[i].Start[0] != TJS_W('*'); ++i)
+			if (TJS_strcmp(lines[i].Start, tag) == 0) return &lines[i];
+		break;
+	}
+	return nullptr;
+}
+
+static void ReplaceScenarioTag(tTVPScenarioCacheItem::tLine &line, const tjs_char *tag)
+{
+	line = {tag, static_cast<tjs_int>(TJS_strlen(tag))};
+}
+
+static bool LoadSettingsTabsHelper()
+{
+	const ttstr helper(TJS_W("file://?/romfs:/compat/system/settings_tabs.tjs"));
+	if (!TVPIsExistentStorage(helper)) return false;
+	TVPExecuteStorage(helper);
+	return true;
+}
+
+static void CacheSettingsTabs(tTVPScenarioCacheItem::tLine *lines, tjs_int count,
+	tTVPScenarioCacheItem::tLine &loadPage)
+{
+	auto *open = FindScenarioTag(lines, count, TJS_W("*open"), TJS_W("[syspage uiload page=back]"));
+	auto *redraw = FindScenarioTag(lines, count, TJS_W("*redraw"), TJS_W("[syspage uiload page=fore]"));
+	auto *game = FindScenarioTag(lines, count, TJS_W("*game"), TJS_W("[syssave]"));
+	auto *title = FindScenarioTag(lines, count, TJS_W("*title"), TJS_W("[syssave]"));
+	auto *resume = FindScenarioTag(lines, count, TJS_W("*return"), TJS_W("[backlay]"));
+	if (!open || !redraw || !game || !title || !resume) return;
+
+	if (!LoadSettingsTabsHelper()) return;
+	ReplaceScenarioTag(*open, TJS_W("[eval exp='global.__krkrnsSettingsTabs.open()']"));
+	ReplaceScenarioTag(loadPage, TJS_W("[krkrnssettingsswitch]"));
+	ReplaceScenarioTag(*redraw, TJS_W("[eval exp='global.__krkrnsSettingsTabs.redraw()']"));
+	const auto *saveOnClose = TJS_W("[eval exp='global.__krkrnsSettingsTabs.close()'][syssave]");
+	ReplaceScenarioTag(*game, saveOnClose);
+	ReplaceScenarioTag(*title, saveOnClose);
+	const auto *freePage = FindScenarioTag(lines, count, TJS_W("*return"), TJS_W("[syspage free page=back]"));
+	const auto *closeHook = FindScenarioTag(lines, count, TJS_W("*return"), TJS_W("[syshook name=\"option.close.init\"]"));
+	if (freePage == resume + 1 && closeHook == freePage + 1 &&
+		FindScenarioTag(lines, count, TJS_W("*return"), TJS_W("[systrans name=\"option.close\" method=crossfade time=300]")))
+		ReplaceScenarioTag(*resume, TJS_W("[eval exp='global.__krkrnsSettingsTabs.prepareResumeCopy()'][backlay]"
+			"[eval exp='global.__krkrnsSettingsTabs.restoreResumeCopy()']"));
+	else
+		ReplaceScenarioTag(*resume, TJS_W("[eval exp='global.__krkrnsSettingsTabs.close()'][backlay]"));
+}
+
+static void OptimizeSettingsTabs(tTVPScenarioCacheItem::tLine *lines, tjs_int count)
+{
+	const tjs_char *const pageTags[] = {
+		TJS_W("[stoptrans]"),
+		TJS_W("[backlay]"),
+		TJS_W("[syshook name=\"option.page.init\"]"),
+		TJS_W("[syspage uiload page=back]"),
+		TJS_W("[systrans name=\"option.page\" method=crossfade time=300]"),
+		TJS_W("[wt]"),
+		TJS_W("*page_done"),
+	};
+	for (tjs_int line = 0; line < count; ++line)
+	{
+		if (TJS_strcmp(lines[line].Start, TJS_W("*page")) != 0) continue;
+
+		tjs_int next = line + 1;
+		tjs_int tagLines[sizeof(pageTags) / sizeof(pageTags[0])];
+		for (size_t i = 0; i < sizeof(tagLines) / sizeof(tagLines[0]); ++i)
+		{
+			while (next < count && lines[next].Length == 0) ++next;
+			if (next == count || TJS_strcmp(lines[next].Start, pageTags[i]) != 0) return;
+			tagLines[i] = next++;
+		}
+		if (!TVPIsExistentStorage(TJS_W("option_8keyboard1.pbd")) ||
+			!TVPIsExistentStorage(TJS_W("option_0simple.pbd"))) return;
+
+		// This split layout supports rebuilding the front page through *redraw.
+		// Preserve label and line indices for saved scenario positions.
+		lines[tagLines[1]] = {TJS_W(""), 0};
+		auto &loadPage = lines[tagLines[3]];
+		ReplaceScenarioTag(loadPage, TJS_W("[syspage uiload page=fore]"));
+		lines[tagLines[4]] = {TJS_W(""), 0};
+		lines[tagLines[5]] = {TJS_W(""), 0};
+		CacheSettingsTabs(lines, count, loadPage);
+		return;
+	}
+}
+#endif
 //---------------------------------------------------------------------------
 void tTVPScenarioCacheItem::LoadScenario(const ttstr & name, bool isstring)
 {
@@ -187,6 +287,45 @@ void tTVPScenarioCacheItem::LoadScenario(const ttstr & name, bool isstring)
 	LineCount = count;
 			// tab-only last line will not be counted in pass2, thus makes
 			// pass2 counted lines are lesser than pass1 lines.
+#ifdef __SWITCH__
+	if (!isstring)
+	{
+		const auto scenario = TVPExtractStorageName(name);
+		if (scenario == TJS_W("option.ks"))
+			OptimizeSettingsTabs(Lines, LineCount);
+		else if (scenario == TJS_W("title.ks"))
+		{
+			if (FindScenarioTag(Lines, LineCount, TJS_W("*start|"), TJS_W("[syscurrent name=\"title\"]")) &&
+				FindScenarioTag(Lines, LineCount, TJS_W("*game"), TJS_W("[sysjump from=\"title\" to=\"game\"]")))
+			{
+				const ttstr cursor(TJS_W("file://?/romfs:/compat/system/dialogue_cursor.tjs"));
+				if (TVPIsExistentStorage(cursor)) TVPExecuteStorage(cursor);
+			}
+#if defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+			const bool supportsContinue =
+				FindScenarioTag(Lines, LineCount, TJS_W("*wait"), TJS_W("[s]")) &&
+				TVPIsExistentStorage(TJS_W("gamecont.tjs"));
+			const bool splitSettings = supportsContinue &&
+				TVPIsExistentStorage(TJS_W("option_8keyboard1.pbd"));
+			if (splitSettings || (supportsContinue && TVPIsExistentStorage(TJS_W("loadinit.ks"))))
+				TVPWarmKAGContinueImages();
+			if (splitSettings)
+			{
+				const ttstr replay(TJS_W("file://?/romfs:/compat/system/scene_replay.tjs"));
+				if (TVPIsExistentStorage(replay)) TVPExecuteStorage(replay);
+			}
+#endif
+		}
+#if defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+		else if (scenario == TJS_W("loadinit.ks") &&
+			FindScenarioTag(Lines, LineCount, TJS_W("*doload"), TJS_W("[eval exp=terminator.invoke()]")))
+		{
+			// Keep the preloaded resources through load-time compaction.
+			TVPPreferKAGContinueImages();
+		}
+#endif
+	}
+#endif
 }
 //---------------------------------------------------------------------------
 void tTVPScenarioCacheItem::EnsureLabelCache()

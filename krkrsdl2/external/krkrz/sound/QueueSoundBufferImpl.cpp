@@ -369,7 +369,7 @@ tjs_int tTJSNI_QueueSoundBuffer::FireLabelEventsAndGetNearestLabelEventStep( tjs
 	tTJSCriticalSectionHolder holder(BufferCS);
 
 	if(!BufferPlaying) return TVP_TIMEOFS_INVALID_VALUE; // buffer is not currently playing
-	if(!Player.IsPlaying()) return TVP_TIMEOFS_INVALID_VALUE; // direct sound buffer is not currently playing
+	if(!Player.IsPlaying() || Player.IsPaused()) return TVP_TIMEOFS_INVALID_VALUE;
 
 	if(LabelEventQueue.size() == 0) return TVP_TIMEOFS_INVALID_VALUE; // no more events
 
@@ -400,7 +400,7 @@ tjs_int tTJSNI_QueueSoundBuffer::GetNearestEventStep() {
 	// (current tick is taken from TVPGetTickCount)
 	tTJSCriticalSectionHolder holder(BufferCS);
 
-	if(LabelEventQueue.size() == 0) return TVP_TIMEOFS_INVALID_VALUE; // no more events
+	if(Player.IsPaused() || LabelEventQueue.empty()) return TVP_TIMEOFS_INVALID_VALUE;
 
 	// calculate current playing decodepos
 	// at this point, LastCheckedDecodePos must not be -1
@@ -420,7 +420,7 @@ void tTJSNI_QueueSoundBuffer::FlushAllLabelEvents() {
 	LabelEventQueue.clear();
 }
 //---------------------------------------------------------------------------
-void tTJSNI_QueueSoundBuffer::StartPlay()
+void tTJSNI_QueueSoundBuffer::StartPlay(std::optional<tjs_uint64> position)
 {
 	// KRKR-ns device diagnosis: this runs on the main thread, waits for the
 	// decode thread (Thread->ClearQueue) and decodes into the first buffers
@@ -457,6 +457,9 @@ void tTJSNI_QueueSoundBuffer::StartPlay()
 	{	// thread protected block
 		tTJSCriticalSectionHolder holder(BufferCS);
 		Player.ClearSampleQueue();
+		// Playback offsets start again at zero for the new voice.
+		LabelEventQueue.clear();
+		if(position) LoopManager->SetPosition(*position);
 
 		CreateSoundBuffer();
 
@@ -545,7 +548,22 @@ bool tTJSNI_QueueSoundBuffer::GetPaused() const {
 }
 //---------------------------------------------------------------------------
 void tTJSNI_QueueSoundBuffer::SetPaused(bool b) {
+#ifdef __SWITCH__
+	tjs_int labelEventStep = TVP_TIMEOFS_INVALID_VALUE;
+	{
+		tTJSCriticalSectionHolder holder(BufferCS);
+		if(!Player.SetPaused(b) || b || !BufferPlaying) return;
+
+		// Exclude the time spent paused from the label clock.
+		ResetLastCheckedDecodePos();
+		labelEventStep = GetNearestEventStep();
+	}
+	// The sound event thread acquires the sound-list lock before BufferCS.
+	if(labelEventStep != TVP_TIMEOFS_INVALID_VALUE)
+		ReschedulePendingLabelEvent(std::max<tjs_int>(0, labelEventStep));
+#else
 	Player.SetPsused( b );
+#endif
 }
 //---------------------------------------------------------------------------
 void tTJSNI_QueueSoundBuffer::Open(const ttstr & storagename) {
@@ -635,17 +653,19 @@ tjs_uint64 tTJSNI_QueueSoundBuffer::GetSamplePosition() {
 }
 //---------------------------------------------------------------------------
 void tTJSNI_QueueSoundBuffer::SetSamplePosition(tjs_uint64 pos) {
-	tjs_uint64 possamples = pos; // in samples
+	if(!LoopManager || (InputFormat.TotalSamples && InputFormat.TotalSamples <= pos)) return;
 
-	if(InputFormat.TotalSamples && InputFormat.TotalSamples <= possamples) return;
-
-	if(BufferPlaying && Player.IsPlaying() ) {
+	{
+		tTJSCriticalSectionHolder holder(BufferCS);
+		if(!BufferPlaying) {
+			LoopManager->SetPosition(pos);
+			return;
+		}
 		StopPlay();
-		LoopManager->SetPosition(possamples);
-		StartPlay();
-	} else {
-		LoopManager->SetPosition(possamples);
 	}
+	// Drain the retired decoder work before changing the source cursor.
+	// StartPlay keeps the pause preference when it primes the replacement voice.
+	StartPlay(pos);
 }
 //---------------------------------------------------------------------------
 tjs_uint64 tTJSNI_QueueSoundBuffer::GetPosition() {
@@ -832,7 +852,7 @@ tjs_int tTJSNI_QueueSoundBuffer::GetVisBuffer(tjs_int16 *dest, tjs_int numsample
 	if(!UseVisBuffer) return 0;
 	if(!Decoder) return 0;
 	if(!Player.HasStream()) return 0;
-	if(!Player.IsPlaying() || !BufferPlaying) return 0;
+	if(!Player.IsPlaying() || Player.IsPaused() || !BufferPlaying) return 0;
 
 	if(channels != InputFormat.Channels && channels != 1) return 0;
 

@@ -32,7 +32,7 @@ static const tjs_int gloss[64] = {
 #define TURN_WIDTH_FACTOR 2
 // 1 を設定すると 2 を設定したときよりも一度に回転するブロックの数が多くなる
 //---------------------------------------------------------------------------
-class tTVPTurnTransHandler : public iTVPDivisibleTransHandler
+class tTVPTurnTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
     //	'モザイク' トランジションハンドラクラスの実装
 

@@ -35,6 +35,7 @@ class FontSystem {
 
 	tTVPFont DefaultFont;
 	bool DefaultLOGFONTCreated;
+	tjs_uint32 CatalogRevision = 0;
 
 	void InitFontNames();
 	//---------------------------------------------------------------------------
@@ -49,6 +50,7 @@ public:
 		return DefaultFont;
 	}
 	bool FontExists( const tjs_string &name );
+	tjs_uint32 GetCatalogRevision() const { return CatalogRevision; }
 	// Font.addFont でストレージ内のフォントを追加する
 	// faces が期待通り動作するのは FreeType のみ、GDI では読み込まれたフェイス名は現在正しく取得出来ない
 	void AddExtraFont( const tjs_string& storage, std::vector<ttstr>* faces );

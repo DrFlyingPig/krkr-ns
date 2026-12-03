@@ -19,6 +19,10 @@
 #include "tjsGlobalStringMap.h"
 #include "tjsDebug.h"
 #include "KrkrNSVMProf.h"
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+#include "KrkrNSPerf.h"
+#include <chrono>
+#endif
 
 
 namespace TJS
@@ -763,19 +767,29 @@ static bool UnsafePredictRebuildSize(tjs_int requestcount, tjs_int &size) {
 }
 void tTJSCustomObject::RebuildHash()
 {
+	RebuildHashOnNamedRead(true);
+}
+//---------------------------------------------------------------------------
+void tTJSCustomObject::RebuildHashOnNamedRead(bool accessPendingItems)
+{
 	::krkr_exact_proof::DispatchHold proofHold(this,nullptr);
-	::krkr_exact_proof::Access(this);
+	if (accessPendingItems) ::krkr_exact_proof::Access(this);
 	tjs_int predicted = 0;
 	if (!UnsafePredictRebuildSize(Count, predicted) || predicted != HashSize)
 		::krkr_exact_proof::BeforeClassMutation(this);
 	// Preserve evaluation of Count after a required outer barrier.
-	RebuildHash( Count );
+	RebuildHashStorage(Count, accessPendingItems);
 }
 //---------------------------------------------------------------------------
 void tTJSCustomObject::RebuildHash( tjs_int requestcount )
 {
+	RebuildHashStorage(requestcount, true);
+}
+//---------------------------------------------------------------------------
+void tTJSCustomObject::RebuildHashStorage(tjs_int requestcount, bool accessPendingItems)
+{
 	::krkr_exact_proof::DispatchHold proofHold(this,nullptr);
-	::krkr_exact_proof::Access(this);
+	if (accessPendingItems) ::krkr_exact_proof::Access(this);
 	tjs_int predicted = 0;
 	const bool known = UnsafePredictRebuildSize(requestcount, predicted);
 	const tjs_int oldSize = HashSize;
@@ -871,7 +885,8 @@ void tTJSCustomObject::RebuildHash( tjs_int requestcount )
 		HashSize = newhashsize;
 		HashMask = newhashmask;
 
-		DeleteAllMembers();
+		if (accessPendingItems) DeleteAllMembers();
+		else DeleteNamedMembers();
 		delete [] Symbols;
 
 		HashMask = _HashMask;
@@ -883,7 +898,8 @@ void tTJSCustomObject::RebuildHash( tjs_int requestcount )
 	}
 
 	// delete all current members
-	DeleteAllMembers();
+	if (accessPendingItems) DeleteAllMembers();
+	else DeleteNamedMembers();
 	delete [] Symbols;
 
 	// assign new members
@@ -944,6 +960,11 @@ void tTJSCustomObject::DeleteAllMembers(void)
 {
 	::krkr_exact_proof::DispatchHold proofHold(IsInvalidating ? nullptr : this,nullptr);
 	::krkr_exact_proof::BeforeClassMutation(this); if (!IsInvalidating) ::krkr_exact_proof::Access(this);
+	DeleteNamedMembers();
+}
+//---------------------------------------------------------------------------
+void tTJSCustomObject::DeleteNamedMembers()
+{
 	KrkrNSVMProfScope profile;
 	profile.Begin(TJS_W("Object.DeleteAllMembers"), -1, TJS_W("<native>"), 0, 0);
 	// delete all members
@@ -1462,9 +1483,33 @@ tTJSCustomObject::PropGet(tjs_uint32 flag, const tjs_char * membername, tjs_uint
 	if (membername) ::krkr_exact_proof::Access(this);
 	if(RebuildHashMagic != TJSGlobalRebuildHashMagic)
 	{
-		RebuildHash();
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+		::krkr_exact_proof::SavePointNamedRehashScope deferItems(
+			!membername && !flag && GetValidity() ? this : nullptr, objthis);
+		if (deferItems)
+		{
+			const bool probe = krkrsdl2_perf_enabled();
+			const auto start = probe ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+			const auto oldMagic = RebuildHashMagic;
+			const auto oldSize = HashSize;
+			const auto count = Count;
+			tjs_int predicted = 0;
+			const bool known = probe && UnsafePredictRebuildSize(count, predicted);
+			RebuildHashOnNamedRead(false);
+			if (probe) {
+				const auto elapsed = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - start).count();
+				KRKRNS_LOG_DEFERRED("[psb-save-point-keep-rehash] line=%d epoch=%u->%u named=%d old=%d predicted=%d after=%d ms=%.3f",
+					static_cast<int>(deferItems.Line()), static_cast<unsigned>(oldMagic),
+					static_cast<unsigned>(RebuildHashMagic), static_cast<int>(count),
+					static_cast<int>(oldSize), known ? static_cast<int>(predicted) : -1,
+					static_cast<int>(HashSize), elapsed);
+			}
+		}
+		else
+#endif
+			RebuildHash();
 	}
-
 
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;

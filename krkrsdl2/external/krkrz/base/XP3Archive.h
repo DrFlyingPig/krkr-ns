@@ -14,7 +14,14 @@
 
 
 #include "StorageIntf.h"
+#include <functional>
 
+#ifdef __SWITCH__
+#include <cstdint>
+#include <memory>
+
+struct KrkrSharedBytes;
+#endif
 
 
 /*[*/
@@ -69,6 +76,10 @@ TJS_EXP_FUNC_DEF(void, TVPSetXP3ArchiveExtractionFilter, (tTVPXP3ArchiveExtracti
 TJS_EXP_FUNC_DEF(void, TVPSetXP3ArchiveContentFilter, (tTVPXP3ArchiveContentFilter filter));
 // Launcher image decoding must never invoke a game's archive callbacks.
 extern bool TVPHasXP3ArchiveFilters();
+// Returns a native reader for a supported stateless filter script.
+// The script is matched as data, and the returned reader never sets global hooks.
+using tTVPKnownXP3Filter = std::function<void(tTVPXP3ExtractionFilterInfo &)>;
+extern tTVPKnownXP3Filter TVPGetKnownXP3Filter(const std::string &script);
 //---------------------------------------------------------------------------
 
 
@@ -98,6 +109,8 @@ extern tjs_uint TVPGetXP3SegmentCacheOneLimit();
 extern void TVPSetXP3SegmentCacheOneLimit(tjs_uint limit);
 extern tjs_uint TVPGetXP3SegmentCacheLimit();
 extern void TVPSetXP3SegmentCacheLimit(tjs_uint limit);
+extern void TVPPrepareBgm27Segment() noexcept;
+extern void TVPClearBgm27SegmentPreparation() noexcept;
 #endif
 //---------------------------------------------------------------------------
 struct tTVPXP3ArchiveSegment
@@ -112,6 +125,15 @@ struct tTVPXP3ArchiveSegment
 class tTVPXP3Archive : public tTVPArchive
 {
 	ttstr Name;
+
+#ifdef __SWITCH__
+	friend class tTVPXP3ArchiveStream;
+	std::uint64_t ContentGeneration = 0;
+	// One weak entry per mounted archive. Only active readers retain its bytes.
+	std::weak_ptr<const tjs_uint8> SharedEntry;
+	tjs_int SharedEntryIndex = -1;
+	std::uint64_t SharedEntryGeneration = 0;
+#endif
 
 	struct tArchiveItem
 	{
@@ -191,8 +213,18 @@ public:
 			tjs_uint64 orgsize);
 	~tTVPXP3ArchiveStream();
 	tTJSVariant &GetFilterContext() { return FilterContext; }
+#ifdef __SWITCH__
+	KrkrSharedBytes ShareUnfilteredCompressedEntry();
+	tjs_uint32 GetFileHash() const { return Owner->GetFileHash(StorageIndex); }
+#endif
 
 private:
+#ifdef __SWITCH__
+	friend void TVPPrepareBgm27Segment() noexcept;
+	bool IsBgm27Segment() const;
+	void PrepareBgm27Segment();
+	void OpenBgm27Segment(bool trace);
+#endif
 	void EnsureSegment(); // ensure accessing to current segment
 	void SeekToPosition(tjs_uint64 pos); // open segment at 'pos' and seek
 	bool OpenNextSegment();

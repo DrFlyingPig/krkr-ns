@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -16,6 +17,9 @@
 #include <vector>
 #include <zlib.h>
 #if defined(__SWITCH__) && !defined(KRKRNS_BITMAP_GPU_TEST_BUDGET)
+#include "KrkrNSPaths.h"
+#endif
+#if defined(__SWITCH__) && !defined(KRKRNS_BITMAP_GPU_TEST_BUDGET)
 #include <switch.h>
 #endif
 
@@ -23,6 +27,25 @@ namespace krkrns
 {
 namespace
 {
+#if defined(__SWITCH__) || defined(KRKRNS_GPU_FLIP_UPLOAD_TEST)
+bool FlipUploadEnabled() noexcept
+{
+#if defined(KRKRNS_GPU_FLIP_UPLOAD_TEST)
+    return SDL_GetHintBoolean("KRKRNS_TEST_FLIP_UPLOAD", SDL_TRUE) == SDL_TRUE;
+#elif defined(__SWITCH__) && !defined(KRKRNS_BITMAP_GPU_TEST_BUDGET)
+    static const bool enabled = [] {
+        std::FILE* marker = std::fopen(KRKRNS_BASE_A "/gpu-flip-upload.txt", "rb");
+        if (!marker) return false;
+        std::fclose(marker);
+        KRKRNS_LOG("[gpu] experimental bottom-up source upload enabled");
+        return true;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+#endif
 std::uint64_t TextureBudget() noexcept
 {
 #ifdef KRKRNS_BITMAP_GPU_TEST_BUDGET
@@ -37,6 +60,7 @@ std::uint64_t TextureBudget() noexcept
 #endif
 }
 constexpr int ReadTile = 512;
+constexpr std::uint64_t MaxUploadPatchBytes = 4 * 1024 * 1024;
 struct RendererEpoch;
 class SubmittedGPUFailure final : public std::exception
 {
@@ -259,12 +283,15 @@ SDL_Texture* TakePooledTexture(RendererEpoch& epoch, int width, int height, bool
     return nullptr;
 }
 
-void DrainTexturePool(RendererEpoch& epoch)
+void TrimTexturePool(RendererEpoch& epoch, std::uint64_t limit = 0)
 {
-    for (auto& pooled : epoch.pool) SDL_DestroyTexture(pooled.texture);
-    epoch.pool.clear();
-    epoch.bytes.fetch_sub(epoch.poolBytes, std::memory_order_relaxed);
-    epoch.poolBytes = 0;
+    while (!epoch.pool.empty() && epoch.bytes.load(std::memory_order_relaxed) > limit) {
+        const auto pooled = epoch.pool.front();
+        epoch.pool.erase(epoch.pool.begin());
+        SDL_DestroyTexture(pooled.texture);
+        epoch.poolBytes -= pooled.bytes;
+        epoch.bytes.fetch_sub(pooled.bytes, std::memory_order_relaxed);
+    }
 }
 
 void Unlink(RendererEpoch& epoch, ResidentFrameState* state)
@@ -274,10 +301,10 @@ void Unlink(RendererEpoch& epoch, ResidentFrameState* state)
     if (state->allNext) state->allNext->allPrevious = state->allPrevious;
 }
 
-void DestroyTexture(RendererEpoch& epoch, ResidentFrameState& state)
+void DestroyTexture(RendererEpoch& epoch, ResidentFrameState& state, bool recycle = true)
 {
     if (auto* texture = state.texture.exchange(nullptr)) {
-        if (state.streaming && epoch.alive.load(std::memory_order_relaxed) &&
+        if (recycle && state.streaming && epoch.alive.load(std::memory_order_relaxed) &&
             epoch.pool.size() < TexturePoolMaxEntries &&
             epoch.poolBytes + state.bytes <= TexturePoolMaxBytes) {
             epoch.pool.push_back({texture, state.width, state.height, state.opaque, state.bytes});
@@ -336,12 +363,53 @@ void DrainRetired(const std::shared_ptr<RendererEpoch>& epoch)
 bool ValidView(const BitmapView& view)
 {
     const auto pitch = view.pitch < 0 ? -std::int64_t(view.pitch) : std::int64_t(view.pitch);
-    return view.storage && view.serial && (view.sourceHandle ? view.sourceHandle.Matches(view) : view.row0 != nullptr) && view.bpp == 32 &&
+    bool pixels = view.sourceHandle ? view.sourceHandle.Matches(view) : view.row0 != nullptr;
+    if (view.externalView) {
+        const auto& tracked = *view.externalView;
+        if (!tracked.revision || view.sourceHandle || view.gpuWriteTracked || view.gpuTexture ||
+            !tracked.revision->alive.load(std::memory_order_acquire) ||
+            tracked.revision->version.load(std::memory_order_acquire) != view.version)
+            return false;
+        if (tracked.frame) pixels = !view.row0 && !tracked.cpuPixels;
+        else if (tracked.cpuPixels && view.width > 0 && view.height > 0 && pitch > 0) {
+            const auto bytes = std::uint64_t(pitch) * std::uint64_t(view.height);
+            pixels = bytes <= tracked.cpuPixels->size() && !view.row0;
+        } else pixels = false;
+    }
+    return view.storage && view.serial && pixels && view.bpp == 32 &&
         view.width > 0 && view.height > 0 &&
         std::int64_t(view.width) * 4 <= pitch &&
         pitch <= (std::numeric_limits<int>::max)() &&
         std::uint64_t(pitch) * std::uint64_t(view.height) <=
             std::uint64_t((std::numeric_limits<std::ptrdiff_t>::max)());
+}
+
+bool SameCPULayout(const BitmapView& left, const BitmapView& right) noexcept
+{
+    return left.row0 == right.row0 && left.pitch == right.pitch &&
+           left.width == right.width && left.height == right.height && left.bpp == right.bpp;
+}
+
+bool CanUseCPUWriteBounds(const BitmapView& view) noexcept
+{
+    return !view.volatileCPU && !view.sourceHandle && !view.externalView && !view.gpuTexture &&
+           (!view.gpuWriteTracked || !view.gpuWriteTracked->load(std::memory_order_acquire));
+}
+
+bool AddExternalView(ExternalBitmapTransaction& transaction, const BitmapView& view)
+{
+    return !view.externalView || (view.externalView->revision &&
+        transaction.Add(view.externalView->revision, view.version));
+}
+
+bool FlippedSourceRect(const SDL_Rect& source, int height, SDL_Rect& flipped)
+{
+    const auto y = std::int64_t(height) - source.y - source.h;
+    if (y < (std::numeric_limits<int>::min)() || y > (std::numeric_limits<int>::max)())
+        return false;
+    flipped = source;
+    flipped.y = int(y);
+    return true;
 }
 
 struct Key
@@ -377,17 +445,22 @@ class RendererScope
 public:
     explicit RendererScope(SDL_Renderer* value) : renderer(value), target(SDL_GetRenderTarget(value))
     {
-        SDL_RenderGetViewport(renderer, &viewport);
-        SDL_RenderGetClipRect(renderer, &clip);
-        clipped = SDL_RenderIsClipEnabled(renderer);
-        SDL_RenderGetScale(renderer, &scaleX, &scaleY);
-        SDL_RenderGetLogicalSize(renderer, &logicalWidth, &logicalHeight);
-        integerScale = SDL_RenderGetIntegerScale(renderer);
+        if (target) {
+            SDL_RenderGetViewport(renderer, &viewport);
+            SDL_RenderGetClipRect(renderer, &clip);
+            clipped = SDL_RenderIsClipEnabled(renderer);
+            SDL_RenderGetScale(renderer, &scaleX, &scaleY);
+            SDL_RenderGetLogicalSize(renderer, &logicalWidth, &logicalHeight);
+            integerScale = SDL_RenderGetIntegerScale(renderer);
+        }
         SDL_GetRenderDrawColor(renderer, &red, &green, &blue, &alpha);
         SDL_GetRenderDrawBlendMode(renderer, &blend);
     }
     bool Begin(SDL_Texture* texture)
     {
+        // SDL sets pixel coordinates for the texture and backs up the
+        // window viewport. Preserve that exact backup for fractional scaling.
+        if (!target) return SDL_SetRenderTarget(renderer, texture) == 0;
         return SDL_SetRenderTarget(renderer, texture) == 0 &&
             SDL_RenderSetLogicalSize(renderer, 0, 0) == 0 &&
             SDL_RenderSetIntegerScale(renderer, SDL_FALSE) == 0 &&
@@ -399,11 +472,13 @@ public:
     {
         if (restored) return true;
         bool good = SDL_SetRenderTarget(renderer, target) == 0;
-        good = SDL_RenderSetLogicalSize(renderer, logicalWidth, logicalHeight) == 0 && good;
-        good = SDL_RenderSetIntegerScale(renderer, integerScale) == 0 && good;
-        good = SDL_RenderSetScale(renderer, scaleX, scaleY) == 0 && good;
-        good = SDL_RenderSetViewport(renderer, &viewport) == 0 && good;
-        good = SDL_RenderSetClipRect(renderer, clipped ? &clip : nullptr) == 0 && good;
+        if (target) {
+            good = SDL_RenderSetLogicalSize(renderer, logicalWidth, logicalHeight) == 0 && good;
+            good = SDL_RenderSetIntegerScale(renderer, integerScale) == 0 && good;
+            good = SDL_RenderSetScale(renderer, scaleX, scaleY) == 0 && good;
+            good = SDL_RenderSetViewport(renderer, &viewport) == 0 && good;
+            good = SDL_RenderSetClipRect(renderer, clipped ? &clip : nullptr) == 0 && good;
+        }
         good = SDL_SetRenderDrawColor(renderer, red, green, blue, alpha) == 0 && good;
         good = SDL_SetRenderDrawBlendMode(renderer, blend) == 0 && good;
         restored = good;
@@ -448,6 +523,7 @@ struct GLTextureCopier
     typedef unsigned (*CheckFramebufferStatus)(unsigned);
     typedef void (*CopyTexSubImage2D)(unsigned, int, int, int, int, int, int, int);
     typedef void (*GetIntegerv)(unsigned, int*);
+    typedef unsigned (*GetError)();
 
     static constexpr unsigned kFramebuffer = 0x8D40;
     static constexpr unsigned kColorAttachment0 = 0x8CE0;
@@ -463,6 +539,7 @@ struct GLTextureCopier
     CheckFramebufferStatus checkFramebufferStatus = nullptr;
     CopyTexSubImage2D copyTexSubImage2D = nullptr;
     GetIntegerv getIntegerv = nullptr;
+    GetError getError = nullptr;
     unsigned framebuffer = 0;
     unsigned attachedTexture = 0;
 
@@ -471,7 +548,8 @@ struct GLTextureCopier
 
     bool Ready()
     {
-        if (copyTexSubImage2D) return true;
+        if (copyTexSubImage2D && genFramebuffers && deleteFramebuffers && bindFramebuffer &&
+            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError) return true;
         genFramebuffers = Load<GenFramebuffers>("glGenFramebuffers");
         deleteFramebuffers = Load<DeleteFramebuffers>("glDeleteFramebuffers");
         bindFramebuffer = Load<BindFramebuffer>("glBindFramebuffer");
@@ -479,8 +557,9 @@ struct GLTextureCopier
         checkFramebufferStatus = Load<CheckFramebufferStatus>("glCheckFramebufferStatus");
         copyTexSubImage2D = Load<CopyTexSubImage2D>("glCopyTexSubImage2D");
         getIntegerv = Load<GetIntegerv>("glGetIntegerv");
+        getError = Load<GetError>("glGetError");
         return copyTexSubImage2D && genFramebuffers && deleteFramebuffers && bindFramebuffer &&
-            framebufferTexture2D && checkFramebufferStatus && getIntegerv;
+            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError;
     }
     void Release()
     {
@@ -490,7 +569,7 @@ struct GLTextureCopier
     bool Copy(unsigned source, SDL_Texture* destination, int width, int height)
     {
         if (!source || !destination || width <= 0 || height <= 0) return false;
-        if (!Ready()) return false;
+        if (!Ready() || getError() != 0) return false;
         if (!framebuffer) genFramebuffers(1, &framebuffer);
         if (!framebuffer) return false;
         int previous = 0;
@@ -517,7 +596,7 @@ struct GLTextureCopier
         bool good = false;
         if (target) {
             copyTexSubImage2D(kTexture2D, 0, 0, 0, 0, 0, width, height);
-            good = true;
+            good = getError() == 0;
         }
         SDL_GL_UnbindTexture(destination);
         bindFramebuffer(kFramebuffer, unsigned(previous));
@@ -532,6 +611,8 @@ struct SDLBitmapCompositor::Impl
         bool opaqueTarget = false, targetValid = false, cpuStale = false;
         bool rgbaValid = false, opaqueValid = false, sceneOpaqueValid = false;
         std::uint64_t rgbaVersion = 0, opaqueVersion = 0, used = 0;
+        std::uint64_t boundedWriteVersion = 0;
+        SDL_Rect cpuWriteBounds{};
         std::shared_ptr<ResidentFrameState> target, rgba, opaque, sceneOpaque;
         std::weak_ptr<LoadedBitmapSourceState> loaded;
     };
@@ -541,6 +622,7 @@ struct SDLBitmapCompositor::Impl
     std::shared_ptr<RendererEpoch> epoch;
     std::unordered_map<Key, Entry, KeyHash> entries;
     std::vector<std::uint8_t> scratch;
+    std::array<std::shared_ptr<ResidentFrameState>, 2> uploadPatches;
     // Private group targets are reused by recursion depth, not script storage.
     // A child completes before a sibling can reuse its depth/format slot.
     std::vector<std::array<std::shared_ptr<ResidentFrameState>, 2>> scenePool;
@@ -646,6 +728,11 @@ struct SDLBitmapCompositor::Impl
         if (view.sourceHandle && !view.sourceHandle.Matches(view)) return nullptr;
         auto result = entries.emplace(Identity(view), Entry{});
         auto& entry = result.first->second;
+        // A generation is immutable. Do not reuse a cached upload if a caller
+        // supplies a different owned frame under the same storage/version.
+        if (!result.second && entry.view.version == view.version &&
+            entry.view.externalView != view.externalView &&
+            (entry.view.externalView || view.externalView)) return nullptr;
         // A pre-promotion raw view cannot become a dangling CPU upload after
         // the loaded asset has taken ownership and released its decode buffer.
         if (!view.sourceHandle) {
@@ -661,6 +748,9 @@ struct SDLBitmapCompositor::Impl
             entry.target.reset(); DropSource(entry, entry.rgba); entry.opaque.reset(); entry.sceneOpaque.reset();
             entry.targetValid = entry.rgbaValid = entry.opaqueValid = entry.sceneOpaqueValid = false;
         }
+        if (entry.boundedWriteVersion &&
+            (!SameCPULayout(entry.view, view) || !CanUseCPUWriteBounds(view)))
+            entry.boundedWriteVersion = 0;
         entry.view = view;
         entry.loaded = view.sourceHandle.state_;
         entry.view.sourceHandle = {}; // The file/bitmap cache owns the asset.
@@ -691,7 +781,9 @@ struct SDLBitmapCompositor::Impl
         KRKRNS_STAGE("gpu-reserve");
         const auto budget = TextureBudget();
         if (bytes > budget) return false;
-        DrainRetired(epoch);
+        TrimTexturePool(*epoch, budget - bytes);
+        for (auto& patch : uploadPatches)
+            if (epoch->bytes.load() > budget - bytes) patch.reset();
         while (epoch->bytes.load() > budget - bytes) {
             Entry* victim = nullptr;
             for (auto& item : entries) {
@@ -712,6 +804,7 @@ struct SDLBitmapCompositor::Impl
             if (victim->sceneOpaque && victim->sceneOpaque.use_count() == 1) {
                 victim->sceneOpaque.reset(); victim->sceneOpaqueValid = false;
             }
+            TrimTexturePool(*epoch, budget - bytes);
         }
         return true;
     }
@@ -728,14 +821,15 @@ struct SDLBitmapCompositor::Impl
             }
         } failure{*this};
         const std::uint64_t bytes = std::uint64_t(view.width) * view.height * 4;
-        if (!Reserve(bytes, protect)) return {};
         if (!lease.Acquire()) return {};
-        KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasCreate, bytes);
-        KRKRNS_STAGE("gpu-create");
-        // Upload textures of a matching shape come from the recycle pool; a
-        // render target is never pooled (its contents are assumed undefined).
+        DrainRetired(epoch);
+        // The pool is already charged to the texture budget. A matching
+        // allocation can be reused even when there is no room for a new one.
         SDL_Texture* texture = target ? nullptr : TakePooledTexture(*epoch, view.width, view.height, opaque);
         const bool recycled = texture != nullptr;
+        if (!recycled && !Reserve(bytes, protect)) return {};
+        KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasCreate, bytes);
+        KRKRNS_STAGE("gpu-create");
         if (!texture)
         {
             texture = SDL_CreateTexture(renderer,
@@ -748,7 +842,11 @@ struct SDLBitmapCompositor::Impl
             return {};
         }
         auto* state = new (std::nothrow) ResidentFrameState;
-        if (!state) { SDL_DestroyTexture(texture); return {}; }
+        if (!state) {
+            SDL_DestroyTexture(texture);
+            if (recycled) epoch->bytes.fetch_sub(bytes, std::memory_order_relaxed);
+            return {};
+        }
         state->texture.store(texture);
         state->epoch = epoch; state->width = view.width; state->height = view.height;
         state->bytes = bytes;
@@ -770,8 +868,37 @@ struct SDLBitmapCompositor::Impl
         failure.succeeded = true;
         return result;
     }
-    bool Upload(const std::shared_ptr<ResidentFrameState>& resource, const BitmapView& view)
+    bool Upload(const std::shared_ptr<ResidentFrameState>& resource, const BitmapView& view,
+                bool ordinarySource = false)
     {
+        if (view.externalView && view.externalView->frame)
+        {
+            const auto& frame = view.externalView->frame;
+            if (const auto texture = frame->SharedTextureName()) {
+                // FBO names are local to the current context. Never cache one
+                // across renderer/window destruction or context replacement.
+                GLTextureCopier copier;
+                KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasCopy,
+                    std::uint64_t(view.width) * view.height * 4);
+                const bool copied = copier.Copy(texture, resource->texture.load(), view.width, view.height);
+                copier.Release();
+                if (copied) {
+                    resource->directFlipped = frame->SharedTextureFlipped();
+                    return true;
+                }
+            }
+            // Import failures materialize this exact immutable generation;
+            // the bitmap's CPU mirror may still contain an older frame.
+            const std::size_t pitch = std::size_t(view.width) * 4;
+            if (pitch > std::size_t((std::numeric_limits<int>::max)()) ||
+                std::size_t(view.height) > (std::numeric_limits<std::size_t>::max)() / pitch)
+                return false;
+            scratch.resize(pitch * std::size_t(view.height));
+            if (!frame->Readback(scratch.data(), std::ptrdiff_t(pitch),
+                                 view.width, view.height)) return false;
+            resource->directFlipped = false;
+            return SDL_UpdateTexture(resource->texture.load(), nullptr, scratch.data(), int(pitch)) == 0;
+        }
         // E-mote direct composition: the finished pixels already live in a GL
         // texture of the E-mote context, which shares this renderer's context.
         // Copy them on the GPU instead of round-tripping through glReadPixels.
@@ -790,10 +917,31 @@ struct SDLBitmapCompositor::Impl
                 view.gpuTexture, view.width, view.height);
         }
         KRKRNS_STAGE("gpu-upload");
+        resource->directFlipped = false;
         KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasUpload,
             std::uint64_t(view.width) * view.height * 4);
-        const void* pixels = view.row0;
+        const auto* row0 = view.row0;
+        if (view.externalView && view.externalView->cpuPixels) {
+            row0 = view.externalView->cpuPixels->data();
+            if (view.pitch < 0) row0 += std::size_t(-std::int64_t(view.pitch)) * (view.height - 1);
+        }
+        const void* pixels = row0;
         int pitch = view.pitch;
+#if defined(__SWITCH__) || defined(KRKRNS_GPU_FLIP_UPLOAD_TEST)
+        // Opt-in experiment for ordinary source textures only. Upload the
+        // contiguous bottom-up storage and flip when sampled, avoiding a full
+        // CPU row repack. Targets and exported loaded assets must remain in
+        // logical top-down order because they can be written/read directly.
+        if (ordinarySource && !view.sourceHandle && !view.externalView && pitch < 0) {
+            pixels = row0 + std::ptrdiff_t(view.height - 1) * pitch;
+            pitch = int(-std::int64_t(pitch));
+            if (SDL_UpdateTexture(resource->texture.load(), nullptr, pixels, pitch) != 0) return false;
+            resource->directFlipped = true;
+            return true;
+        }
+#else
+        (void)ordinarySource;
+#endif
         if (pitch < 0) {
             // Attribution: a bottom-up source has to be re-packed before the
             // upload, which copies the whole layer a second time.
@@ -803,10 +951,98 @@ struct SDLBitmapCompositor::Impl
             scratch.resize(rowBytes * view.height);
             for (int y = 0; y < view.height; ++y)
                 std::memcpy(scratch.data() + std::size_t(y) * rowBytes,
-                    view.row0 + std::ptrdiff_t(y) * view.pitch, rowBytes);
+                    row0 + std::ptrdiff_t(y) * view.pitch, rowBytes);
             pixels = scratch.data(); pitch = int(rowBytes);
         }
         return SDL_UpdateTexture(resource->texture.load(), nullptr, pixels, pitch) == 0;
+    }
+    bool MakeUploadHeadroom(std::uint64_t bytes, std::uint64_t reserved) noexcept
+    {
+        const auto budget = TextureBudget();
+        if (reserved > budget || bytes > budget - reserved) return false;
+        const auto limit = budget - reserved - bytes;
+        if (epoch->bytes.load(std::memory_order_relaxed) - epoch->poolBytes > limit) return false;
+        // Optional uploads may reclaim idle textures without evicting a
+        // live layer or consuming the space reserved for this scene.
+        TrimTexturePool(*epoch, limit);
+        return true;
+    }
+    std::uint64_t UploadCPUWriteBounds(SDL_Texture* destination, const BitmapView& view,
+                                      SDL_Rect rect, bool opaque, bool flipped,
+                                      const Entry* protect, std::uint64_t reserved)
+    {
+        auto& patch = uploadPatches[opaque ? 1 : 0];
+        const auto payload = std::uint64_t(rect.w) * rect.h * 4;
+        const auto imageBytes = std::uint64_t(view.width) * view.height * 4;
+        const auto limit = (std::min)(MaxUploadPatchBytes, imageBytes * 3 / 4);
+        if (payload > limit) return 0;
+        const int halfHeight = (rect.h + 1) / 2;
+        if (!patch || patch->width < rect.w || patch->height < halfHeight ||
+            patch->bytes > (std::min)(limit, payload * 2))
+        {
+            BitmapView patchSize;
+            const auto alignPatch = [](int n, int maximum) {
+                constexpr int PatchAlignment = 16;
+                return (std::min)(maximum, ((n - 1) / PatchAlignment + 1) * PatchAlignment);
+            };
+            patchSize.width = alignPatch(rect.w, view.width);
+            patchSize.height = alignPatch(rect.h, view.height);
+            patch.reset();
+            const auto fits = [&] {
+                const auto size = std::uint64_t(patchSize.width) * patchSize.height * 4;
+                return size <= limit && MakeUploadHeadroom(size, reserved);
+            };
+            if (!fits()) {
+                // Limit a single update to two strips when the scene cannot
+                // afford one staging texture for the entire dirty rectangle.
+                patchSize.height = alignPatch(halfHeight, view.height);
+                if (!fits()) return 0;
+            }
+            // The staging texture uses the same SDL format as its destination.
+            // Allocate it outside the streaming recycle pool so varying patch
+            // sizes cannot retain multiple staging allocations.
+            patch = Create(patchSize, true, opaque, protect);
+            if (!patch) return 0;
+        }
+        KRKRNS_STAGE("gpu-upload");
+        const int rowBytes = rect.w * 4;
+        const int patchPitch = patch->width * 4;
+        const auto* pixels = view.row0 + std::ptrdiff_t(rect.y) * view.pitch + std::ptrdiff_t(rect.x) * 4;
+        int stride = view.pitch;
+        if (flipped) {
+            pixels += std::ptrdiff_t(rect.h - 1) * stride;
+            stride = -stride;
+            rect.y = view.height - rect.y - rect.h;
+        }
+        auto* staging = patch->texture.load();
+        std::uint64_t uploadedBytes = 0;
+        // Some drivers corrupt texels outside a sub-image upload. Upload a
+        // complete staging texture per strip and copy only its valid pixels.
+        const auto copyStrip = [&](int offset) {
+            KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasUpload, patch->bytes);
+            KrkrNSPerfScope region(KrkrNSPerfOp::GpuCanvasUploadRegion, patch->bytes);
+            const int rows = (std::min)(rect.h - offset, patch->height);
+            const auto* input = pixels + std::ptrdiff_t(offset) * stride;
+            const auto* uploadPixels = input;
+            if (stride != rowBytes || patchPitch != rowBytes || rows != patch->height) {
+                scratch.resize(std::size_t(patch->bytes));
+                for (int y = 0; y < rows; ++y)
+                    std::memcpy(scratch.data() + std::size_t(y) * patchPitch,
+                                input + std::ptrdiff_t(y) * stride, rowBytes);
+                uploadPixels = scratch.data();
+            }
+            if (SDL_UpdateTexture(staging, nullptr, uploadPixels, patchPitch) != 0) return false;
+            uploadedBytes += patch->bytes;
+            const SDL_Rect from{0, 0, rect.w, rows};
+            const SDL_Rect to{rect.x, rect.y + offset, rect.w, rows};
+            return SDL_RenderCopy(renderer, staging, &from, &to) == 0;
+        };
+        RendererScope scope(renderer);
+        bool copied = scope.Begin(destination);
+        for (int offset = 0; copied && offset < rect.h; offset += patch->height)
+            copied = copyStrip(offset);
+        if (!scope.Restore()) throw SubmittedGPUFailure();
+        return copied ? uploadedBytes : 0;
     }
     bool Read(const std::shared_ptr<ResidentFrameState>& resource,
               std::uint8_t* row0, int pitch, Uint32 format)
@@ -876,7 +1112,8 @@ struct SDLBitmapCompositor::Impl
         }
         return true;
     }
-    std::shared_ptr<ResidentFrameState> Source(Entry& entry, bool opaque)
+    std::shared_ptr<ResidentFrameState> Source(Entry& entry, bool opaque, bool allowFlipped = true,
+                                               std::uint64_t reserved = 0)
     {
         if (!opaque && entry.opaqueTarget && entry.targetValid) return entry.target;
         if (auto asset = entry.loaded.lock(); asset && asset->Matches(entry.view)) {
@@ -906,19 +1143,57 @@ struct SDLBitmapCompositor::Impl
         auto& resource = opaque ? entry.opaque : entry.rgba;
         auto& valid = opaque ? entry.opaqueValid : entry.rgbaValid;
         auto& version = opaque ? entry.opaqueVersion : entry.rgbaVersion;
-        const bool upload = !valid || entry.view.volatileCPU || version != entry.view.version;
-        if (!resource || (upload && resource.use_count() > 1))
+        // A source may already have been cached bottom-up before the same
+        // storage is promoted to a loaded asset. Exported asset frames require
+        // canonical orientation, so replace/re-upload even at the same version.
+        const bool upload = !resource || !valid || entry.view.volatileCPU || version != entry.view.version ||
+                            (!allowFlipped && resource->directFlipped);
+        const bool reuse = upload && resource && resource.use_count() == 1;
+        if (!resource || (upload && !reuse))
             resource = Create(entry.view, false, opaque, &entry);
         if (!resource) return {};
         if (upload) {
-            if (!Upload(resource, entry.view)) { valid = false; return {}; }
+#if defined(__SWITCH__) || defined(KRKRNS_GPU_FLIP_UPLOAD_TEST)
+            const bool ordinarySource = allowFlipped && FlipUploadEnabled() && entry.loaded.expired();
+#else
+            constexpr bool ordinarySource = false;
+#endif
+            const bool bounded = reuse && valid && !entry.opaqueTarget && entry.loaded.expired() &&
+                entry.boundedWriteVersion && entry.boundedWriteVersion == entry.view.version &&
+                version == entry.view.version - 1 && CanUseCPUWriteBounds(entry.view) &&
+                resource->directFlipped == (ordinarySource && entry.view.pitch < 0);
+            valid = false;
+            bool uploaded = false;
+            if (bounded) {
+                const auto& rect = entry.cpuWriteBounds;
+                if (!rect.w) uploaded = true;
+                else if (!resource->streaming)
+                    uploaded = UploadCPUWriteBounds(resource->texture.load(), entry.view,
+                        rect, resource->opaque, resource->directFlipped, &entry, reserved) != 0;
+                else if (std::uint64_t(rect.w) * rect.h * 4 <= MaxUploadPatchBytes) {
+                    // A streaming texture cannot be the destination of the
+                    // GPU copy. Its previous generation has no users, so
+                    // release it before allocating the full-size replacement.
+                    {
+                        std::lock_guard<std::mutex> lock(epoch->mutex);
+                        DestroyTexture(*epoch, *resource, false);
+                    }
+                    resource = Create(entry.view, true, opaque, &entry);
+                    uploaded = resource && Upload(resource, entry.view, ordinarySource);
+                    if (!uploaded) {
+                        resource.reset();
+                        resource = Create(entry.view, false, opaque, &entry);
+                    }
+                }
+            }
+            if (!uploaded && (!resource || !Upload(resource, entry.view, ordinarySource))) return {};
             valid = true; version = entry.view.version;
         }
         return resource;
     }
-    std::shared_ptr<ResidentFrameState> SceneSource(Entry& entry, bool opaque)
+    std::shared_ptr<ResidentFrameState> SceneSource(Entry& entry, bool opaque, std::uint64_t reserved)
     {
-        if (!opaque || !entry.cpuStale) return Source(entry, opaque);
+        if (!opaque || !entry.cpuStale) return Source(entry, opaque, true, reserved);
         // Copy inside a private group ignores source alpha. Derive its RGB888
         // view on GPU when the source is already authoritative there; never
         // force a synchronous CPU mirror just to discard that alpha channel.
@@ -951,6 +1226,8 @@ struct SDLBitmapCompositor::Impl
               const SDL_Rect& from, const SDL_Rect& to, BitmapBlend method,
               int opacity, bool holdAlpha)
     {
+        SDL_Rect flipped{};
+        if (source->directFlipped && !FlippedSourceRect(from, source->height, flipped)) return false;
         if (!Target(target, true)) return false;
         auto* texture = source->texture.load();
         SDL_BlendMode blend = SDL_BLENDMODE_NONE;
@@ -991,7 +1268,7 @@ struct SDLBitmapCompositor::Impl
         KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasDraw,
             std::uint64_t(to.w) * to.h * 4);
         const bool good = source->directFlipped
-            ? SDL_RenderCopyEx(renderer, texture, &from, &to, 0.0, nullptr, SDL_FLIP_VERTICAL) == 0
+            ? SDL_RenderCopyEx(renderer, texture, &flipped, &to, 0.0, nullptr, SDL_FLIP_VERTICAL) == 0
             : SDL_RenderCopy(renderer, texture, &from, &to) == 0;
         if (!good) { EndTarget(); throw SubmittedGPUFailure(); }
         EndPrimitive();
@@ -1064,7 +1341,7 @@ bool SDLBitmapCompositor::ResetRenderer()
                 DestroyTexture(*impl_->epoch, *state);
             // Pooled textures are no longer owner-thread resources; the
             // renderer is about to go away with them.
-            DrainTexturePool(*impl_->epoch);
+            TrimTexturePool(*impl_->epoch);
             impl_->epoch->alive.store(false, std::memory_order_release);
         }
         // A worker may have retired a frame between the first drain and the
@@ -1093,7 +1370,7 @@ void SDLBitmapCompositor::DiscardRenderer() noexcept
                 if (owner) DestroyTexture(*impl_->epoch, *state);
                 else state->texture.store(nullptr);
             }
-            if (owner) DrainTexturePool(*impl_->epoch);
+            if (owner) TrimTexturePool(*impl_->epoch);
             impl_->epoch->alive.store(false, std::memory_order_release);
         }
         // All retired textures have been destroyed (or left owned by SDL for
@@ -1115,16 +1392,55 @@ std::uint64_t SDLBitmapCompositor::LogicalTextureBytes() const noexcept
     return impl_ ? impl_->epoch->bytes.load(std::memory_order_relaxed) : 0;
 }
 
+std::uint64_t SDLBitmapCompositor::UploadDisplayPatch(SDL_Texture* target,
+    const SDL_Surface& surface, const SDL_Rect& changed)
+{
+    if (!target || !surface.pixels || !surface.format ||
+        surface.format->format != SDL_PIXELFORMAT_RGB888 || SDL_MUSTLOCK(&surface) ||
+        surface.pitch < std::int64_t(surface.w) * 4 ||
+        changed.w <= 0 || changed.h <= 0 || changed.x < 0 || changed.y < 0 ||
+        std::int64_t(changed.x) + changed.w > surface.w ||
+        std::int64_t(changed.y) + changed.h > surface.h ||
+        std::uint64_t(changed.w) * changed.h > std::uint64_t(surface.w) * surface.h / 4)
+        return 0;
+
+    std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
+    if (!impl_ || !impl_->Owner()) return 0;
+    Uint32 format = SDL_PIXELFORMAT_UNKNOWN;
+    int access = 0, width = 0, height = 0;
+    if (SDL_QueryTexture(target, &format, &access, &width, &height) != 0 ||
+        format != SDL_PIXELFORMAT_RGB888 || access != SDL_TEXTUREACCESS_TARGET ||
+        width != surface.w || height != surface.h) return 0;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->EndTarget();
+    BitmapView view;
+    view.row0 = static_cast<std::uint8_t*>(surface.pixels);
+    view.pitch = surface.pitch;
+    view.width = surface.w;
+    view.height = surface.h;
+    try {
+        return impl_->UploadCPUWriteBounds(target, view, changed, true, false, nullptr, 0);
+    } catch (const SubmittedGPUFailure&) {
+        throw;
+    } catch (const std::bad_alloc&) {
+        return 0;
+    }
+}
+
 bool SDLBitmapCompositor::PrepareSource(const BitmapView& view)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
     if (!impl_ || !impl_->Owner() || view.volatileCPU ||
         krkrsdl2_force_software_composition()) return false;
+    ExternalBitmapTransaction transaction;
+    if (!AddExternalView(transaction, view) || !transaction.TryAcquire()) return false;
     try {
         // Count eligible attempts, including cache hits and safe failures.
         // Nested gpu-canvas-upload records distinguish actual source uploads.
         KrkrNSPerfScope perfPrepare(KrkrNSPerfOp::GpuSourcePrepare);
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (auto* old = impl_->Find(view))
+            if (!transaction.Defer(old->view.externalView)) return false;
         auto* entry = impl_->Get(view);
         if (!entry) return false;
         // Source() can normally materialize GPU-only pixels. Preparation must
@@ -1142,7 +1458,7 @@ LoadedBitmapSource SDLBitmapCompositor::CreateLoadedSource(const BitmapView& vie
     bool allowCPURelease)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner() || view.sourceHandle || view.volatileCPU ||
+    if (!impl_ || !impl_->Owner() || view.sourceHandle || view.externalView || view.volatileCPU ||
         !view.row0 || !cpuAllocation || !allocate || !release ||
         krkrsdl2_force_software_composition() || !impl_->Fits(view) ||
         (view.gpuWriteTracked && view.gpuWriteTracked->load(std::memory_order_acquire))) return {};
@@ -1175,7 +1491,7 @@ LoadedBitmapSource SDLBitmapCompositor::CreateLoadedSource(const BitmapView& vie
             std::lock_guard<std::mutex> lock(impl_->mutex);
             auto* entry = impl_->Get(view);
             if (!entry || entry->opaqueTarget || entry->cpuStale) return {};
-            auto texture = impl_->Source(*entry, false);
+            auto texture = impl_->Source(*entry, false, false);
             if (!texture) return {};
             asset->texture = std::move(texture);
             entry->loaded = asset;
@@ -1194,7 +1510,7 @@ LoadedBitmapSource SDLBitmapCompositor::CreateLoadedSource(const BitmapView& vie
 bool SDLBitmapCompositor::SetOpaqueTarget(const BitmapView& view)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner() || view.volatileCPU || view.sourceHandle) return false;
+    if (!impl_ || !impl_->Owner() || view.volatileCPU || view.sourceHandle || view.externalView) return false;
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         auto* entry = impl_->Get(view);
@@ -1209,7 +1525,7 @@ bool SDLBitmapCompositor::SetOpaqueTarget(const BitmapView& view)
 bool SDLBitmapCompositor::IsOpaqueTarget(const BitmapView& view) const noexcept
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_) return false;
+    if (!impl_ || view.externalView) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto* entry = impl_->Find(view);
     return entry && entry->opaqueTarget && !view.volatileCPU;
@@ -1218,7 +1534,7 @@ bool SDLBitmapCompositor::IsOpaqueTarget(const BitmapView& view) const noexcept
 bool SDLBitmapCompositor::HasGPUWrites(const BitmapView& view) const noexcept
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_) return false;
+    if (!impl_ || view.externalView) return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto* entry = impl_->Find(view);
     return entry && entry->cpuStale;
@@ -1253,16 +1569,20 @@ bool SDLBitmapCompositor::TryBlt(const BitmapView& target, int x, int y,
     const BitmapView& source, const SDL_Rect& rect, BitmapBlend method, int opacity, bool holdAlpha)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner() || !ValidView(target) || !ValidView(source) ||
+    if (!impl_ || !impl_->Owner() || target.externalView || !ValidView(target) || !ValidView(source) ||
         Identity(target) == Identity(source) || opacity <= 0 || opacity > 255 ||
         (method != BitmapBlend::Copy && method != BitmapBlend::Alpha &&
          method != BitmapBlend::AddAlpha)) return false;
+    ExternalBitmapTransaction transaction;
+    if (!AddExternalView(transaction, source) || !transaction.TryAcquire()) return false;
     SDL_Rect from{}, to{};
     if (!ClipCopy(target, x, y, source, rect, from, to)) return false;
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         auto* destination = impl_->Find(target);
         if (!destination || !destination->opaqueTarget) return false;
+        if (auto* old = impl_->Find(source))
+            if (!transaction.Defer(old->view.externalView)) return false;
         destination = impl_->Get(target);
         auto* input = impl_->Get(source);
         if (!destination || !input) return false;
@@ -1275,7 +1595,7 @@ bool SDLBitmapCompositor::TryBlt(const BitmapView& target, int x, int y,
 bool SDLBitmapCompositor::TryFill(const BitmapView& target, const SDL_Rect& rect, std::uint32_t color)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner() || !ValidView(target)) return false;
+    if (!impl_ || !impl_->Owner() || target.externalView || !ValidView(target)) return false;
     SDL_Rect clipped{}, bounds{0, 0, target.width, target.height};
     if (!SDL_IntersectRect(&rect, &bounds, &clipped)) return false;
     try {
@@ -1307,12 +1627,13 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
     const std::vector<SceneGroup>& groups)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner() || !ValidView(output) || output.volatileCPU ||
+    if (!impl_ || !impl_->Owner() || output.externalView || !ValidView(output) || output.volatileCPU ||
         groups.empty() || groups.size() > 4096 || !groups[0].opaque ||
         groups[0].width != output.width || groups[0].height != output.height) {
         SDL_SetError("GPU scene: invalid owner, opaque output or root dimensions");
         return false;
     }
+    ExternalBitmapTransaction transaction;
     bool submitted = false;
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1353,7 +1674,8 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
                 if (draw.kind == SceneDrawKind::Group) {
                     if (!self(self, draw.group, depth + 1)) return false;
                 } else if (draw.kind != SceneDrawKind::Bitmap || !impl_->Fits(draw.bitmap) ||
-                           Identity(draw.bitmap) == Identity(output)) return false;
+                           Identity(draw.bitmap) == Identity(output) ||
+                           !AddExternalView(transaction, draw.bitmap)) return false;
             }
             active[index] = false;
             return true;
@@ -1363,6 +1685,9 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
             SDL_SetError("GPU scene: invalid graph, depth, size, opacity, source or one-to-one rectangle");
             return false;
         }
+        // Validate all generations under globally ordered gates before any
+        // scene submission; concurrent publishers fail rather than block.
+        if (!transaction.TryAcquire()) return false;
 
         // Plan unique representations before any upload. A volatile CPU source
         // is captured once per scene, not once per occurrence in its tree.
@@ -1378,7 +1703,8 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
                 const auto& prior = inserted.first->second;
                 if (prior.row0 != draw.bitmap.row0 || prior.width != draw.bitmap.width ||
                     prior.height != draw.bitmap.height || prior.pitch != draw.bitmap.pitch ||
-                    prior.version != draw.bitmap.version || prior.volatileCPU != draw.bitmap.volatileCPU)
+                    prior.version != draw.bitmap.version || prior.volatileCPU != draw.bitmap.volatileCPU ||
+                    prior.externalView != draw.bitmap.externalView)
                     return false;
                 // Copy's constant coverage is applied by scene commands, so
                 // every bitmap representation can reuse its RGBA source.
@@ -1424,6 +1750,7 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
                 optionalFreed += resource->bytes;
             }
         };
+        for (auto& patch : impl_->uploadPatches) disposable(patch, nullptr, 0, false);
         const bool outputResized = resized(output, destination);
         if (outputResized || !destination->target || destination->target->snapshots.load()) {
             outputAdditional = std::uint64_t(output.width) * output.height * 4;
@@ -1485,7 +1812,7 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
         }
         DrainRetired(impl_->epoch);
         const auto allocated = impl_->epoch->bytes.load();
-        const auto minimumRetained = allocated - mandatoryFreed - optionalFreed;
+        const auto minimumRetained = allocated - impl_->epoch->poolBytes - mandatoryFreed - optionalFreed;
         const auto budget = TextureBudget();
         if (additional > budget || minimumRetained > budget - additional) {
             SDL_SetError("GPU scene: texture budget required=%llu limit=%llu retained=%llu source=%llu output=%llu pool=%llu reclaimable=%llu",
@@ -1499,7 +1826,8 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
         // Commit only enough LRU eviction to fit the planned peak. Required
         // source representations and externally pinned resources never enter
         // this list, so individual Create() calls cannot evict a later input.
-        const auto retained = allocated - mandatoryFreed;
+        TrimTexturePool(*impl_->epoch, budget - additional + mandatoryFreed);
+        const auto retained = impl_->epoch->bytes.load() - mandatoryFreed;
         const auto requiredFree = retained + additional > budget ? retained + additional - budget : 0;
         if (requiredFree) {
             std::sort(optional.begin(), optional.end(), [](const Eviction& a, const Eviction& b) { return a.used < b.used; });
@@ -1511,6 +1839,10 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
                 if (victim.valid) *victim.valid = false;
                 if (freed >= requiredFree) break;
             }
+        }
+        for (const auto& item : sourceViews) {
+            if (auto* old = impl_->Find(item.second))
+                if (!transaction.Defer(old->view.externalView)) return false;
         }
         for (const auto& item : sourceViews)
             if (!impl_->Get(item.second)) return false;
@@ -1537,7 +1869,7 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
             auto* entry = impl_->Find(sourceViews.at(item.first));
             auto& textures = sources[item.first];
             for (unsigned opaque = 0; opaque != 2; ++opaque) if (item.second & (1u << opaque)) {
-                textures[opaque] = impl_->SceneSource(*entry, opaque != 0);
+                textures[opaque] = impl_->SceneSource(*entry, opaque != 0, additional);
                 if (!textures[opaque]) return false;
             }
         }
@@ -1664,6 +1996,9 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
         // Vulkan backend) stall instead of returning an error. Detect it before
         // the first pixel is written so the caller falls back to the CPU path.
         for (const auto& command : commands) {
+            SDL_Rect flipped{};
+            if (command.source && command.source->directFlipped &&
+                !FlippedSourceRect(command.from, command.source->height, flipped)) return false;
             if (command.source && command.source->texture.load() == command.target->texture.load()) {
                 SDL_SetError("GPU scene: source is the render target (feedback)");
                 return false;
@@ -1729,8 +2064,14 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
             {
                 KrkrNSPerfScope perf(command.groupBlit ? KrkrNSPerfOp::GpuGroupBlit : KrkrNSPerfOp::GpuCanvasDraw,
                     std::uint64_t(command.to.w) * command.to.h * 4);
-                good = command.source ? SDL_RenderCopy(impl_->renderer, command.source->texture.load(),
-                    &command.from, &command.to) == 0 : SDL_RenderFillRect(impl_->renderer, &command.to) == 0;
+                if (!command.source) good = SDL_RenderFillRect(impl_->renderer, &command.to) == 0;
+                else if (command.source->directFlipped) {
+                    SDL_Rect flipped{};
+                    FlippedSourceRect(command.from, command.source->height, flipped); // preflighted above
+                    good = SDL_RenderCopyEx(impl_->renderer, command.source->texture.load(),
+                        &flipped, &command.to, 0.0, nullptr, SDL_FLIP_VERTICAL) == 0;
+                } else good = SDL_RenderCopy(impl_->renderer, command.source->texture.load(),
+                    &command.from, &command.to) == 0;
             }
             if (!good) { submissionScope.Restore(); throw SubmittedGPUFailure(); }
         }
@@ -1743,6 +2084,7 @@ bool SDLBitmapCompositor::TryRenderScene(const BitmapView& output,
 bool SDLBitmapCompositor::SyncCPU(const BitmapView& view)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
+    if (view.externalView) return false; // source-only; its bitmap owns synchronization
     if (!impl_) return true;
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1758,6 +2100,7 @@ bool SDLBitmapCompositor::SyncCPU(const BitmapView& view)
 void SDLBitmapCompositor::CPUWritten(const BitmapView& view) noexcept
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
+    if (view.externalView) return;
     if (!impl_) return;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (auto* entry = impl_->Find(view)) {
@@ -1766,7 +2109,38 @@ void SDLBitmapCompositor::CPUWritten(const BitmapView& view) noexcept
         entry->view.sourceHandle = {};
         entry->cpuStale = false;
         entry->targetValid = entry->rgbaValid = entry->opaqueValid = entry->sceneOpaqueValid = false;
+        entry->boundedWriteVersion = 0;
     }
+}
+
+void SDLBitmapCompositor::RecordCPUWriteBounds(const BitmapView& before, const BitmapView& after,
+                                               const SDL_Rect& changed) noexcept
+{
+    if (before.storage != after.storage || before.serial != after.serial ||
+        !after.version || after.version - 1 != before.version ||
+        !SameCPULayout(before, after) || !ValidView(after) ||
+        !CanUseCPUWriteBounds(before) || !CanUseCPUWriteBounds(after))
+        return;
+    if (changed.x < 0 || changed.y < 0 || changed.w < 0 || changed.h < 0 ||
+        (changed.w == 0) != (changed.h == 0) ||
+        std::int64_t(changed.x) + changed.w > after.width ||
+        std::int64_t(changed.y) + changed.h > after.height)
+        return;
+    // A full upload is cheaper once almost the entire image needs packing.
+    if (std::uint64_t(changed.w) * changed.h > (std::uint64_t(after.width) * after.height * 3) / 4)
+        return;
+    std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
+    if (!impl_ || !impl_->Owner()) return;
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto* entry = impl_->Find(before);
+    if (!entry || entry->opaqueTarget || !entry->loaded.expired() ||
+        !SameCPULayout(entry->view, before) || !CanUseCPUWriteBounds(entry->view))
+        return;
+    if ((!entry->rgbaValid || entry->rgbaVersion != before.version) &&
+        (!entry->opaqueValid || entry->opaqueVersion != before.version))
+        return;
+    entry->boundedWriteVersion = after.version;
+    entry->cpuWriteBounds = changed;
 }
 
 void SDLBitmapCompositor::Forget(const void* storage, std::uint64_t serial) noexcept
@@ -1786,7 +2160,7 @@ void SDLBitmapCompositor::Forget(const void* storage, std::uint64_t serial) noex
 ResidentFrame SDLBitmapCompositor::GetResidentFrame(const BitmapView& view)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner()) return {};
+    if (!impl_ || !impl_->Owner() || view.externalView) return {};
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->EndTarget();
@@ -1806,7 +2180,7 @@ ResidentFrame SDLBitmapCompositor::GetResidentFrame(const BitmapView& view)
 ResidentFrame SDLBitmapCompositor::GetResidentCanvas(const BitmapView& view)
 {
     std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
-    if (!impl_ || !impl_->Owner()) return {};
+    if (!impl_ || !impl_->Owner() || view.externalView) return {};
     try {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         auto* entry = impl_->Find(view);

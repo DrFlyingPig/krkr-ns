@@ -19,6 +19,14 @@
 #include "tjsUtils.h"
 #include "tjsNative.h"
 #include "tjsArray.h"
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+#include "tjsDictionary.h"
+#include "KrkrNSPerf.h"
+#include <chrono>
+#include <cstdio>
+#include <limits>
+#include <typeinfo>
+#endif
 #include "tjsDebug.h"
 #include "tjsOctPack.h"
 #include "KrkrNSVMProf.h"
@@ -1142,6 +1150,107 @@ void tTJSInterCodeContext::ThrowScriptException(tTJSVariant &val,
 	TJS_eTJSScriptException(msg, this, srcpos, val);
 }
 //---------------------------------------------------------------------------
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+namespace
+{
+struct SavePointGetLineCall;
+thread_local SavePointGetLineCall *SavePointGetLine = nullptr;
+
+struct SavePointGetLineCall
+{
+	const iTJSDispatch2 *Method;
+	const iTJSDispatch2 *Owner;
+	::krkr_exact_proof::SavePointAccess Access;
+	SavePointGetLineCall *Previous;
+	bool Entered = false;
+
+	SavePointGetLineCall(const iTJSDispatch2 *method, const iTJSDispatch2 *owner,
+		::krkr_exact_proof::SavePointAccess access = ::krkr_exact_proof::SavePointAccess::Restore)
+		: Method(method), Owner(owner), Access(access), Previous(SavePointGetLine)
+	{
+		SavePointGetLine = this;
+	}
+
+	~SavePointGetLineCall() { SavePointGetLine = Previous; }
+};
+}
+
+bool tTJSInterCodeContext::FindSenrenLineBinding(iTJSDispatch2 *owner,
+	tTJSVariant &selectedRows, tTJSVariant &selectedMethod) noexcept
+{
+	try
+	{
+		if (!owner || typeid(*owner) != typeid(tTJSCustomObject)) return false;
+		auto *player = static_cast<tTJSCustomObject *>(owner);
+
+		tTJSVariant getLine;
+		if (!player->TryGetStoredSavePointMember(TJS_W("getLine"), getLine) ||
+			getLine.Type() != tvtObject) return false;
+		const auto method = getLine.AsObjectClosureNoAddRef();
+		if (method.ObjThis && method.ObjThis != owner) return false;
+		const auto *context = dynamic_cast<const tTJSInterCodeContext *>(method.Object);
+		if (!context || context->Block != Block || context->SenrenSavePointRole != SavePointRole::GetLine) return false;
+
+		tTJSVariant scenario;
+		if (!player->TryGetStoredSavePointMember(TJS_W("scenario"), scenario) ||
+			scenario.Type() != tvtObject) return false;
+		const auto scene = scenario.AsObjectClosureNoAddRef();
+		if (!scene.Object || typeid(*scene.Object) != typeid(tTJSDictionaryObject) ||
+			(scene.ObjThis && scene.ObjThis != scene.Object)) return false;
+
+		tTJSVariant lines;
+		if (!static_cast<tTJSDictionaryObject *>(scene.Object)->TryGetStoredSavePointMember(TJS_W("lines"), lines) ||
+			lines.Type() != tvtObject) return false;
+		const auto rows = lines.AsObjectClosureNoAddRef();
+		if (!rows.Object || typeid(*rows.Object) != typeid(tTJSArrayObject) ||
+			(rows.ObjThis && rows.ObjThis != rows.Object)) return false;
+
+		selectedRows = lines;
+		selectedMethod = getLine;
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+bool tTJSInterCodeContext::TryAdvanceSenrenSavePoint(tTJSVariant *ra,
+	tTJSVariant &selectedRows, tTJSVariant &selectedMethod) noexcept
+{
+	try
+	{
+		// PC 147 has accepted the normalized integer target. The original
+		// loop resumes at PC 149, including its restore and failure paths.
+		if (ra[-4].Type() != tvtInteger || ra[-4].AsInteger() != 0 ||
+			ra[-3].Type() != tvtInteger || ra[-1].Type() != tvtObject) return false;
+		auto *owner = ra[-1].AsObjectNoAddRef();
+		if (!owner || typeid(*owner) != typeid(tTJSCustomObject)) return false;
+		auto *player = static_cast<tTJSCustomObject *>(owner);
+		tTJSVariant pointSlot;
+		if (!player->TryGetStoredSavePointMember(TJS_W("SAVE_POINT"), pointSlot) ||
+			pointSlot.Type() != tvtInteger || pointSlot.AsInteger() != 0) return false;
+
+		tTJSVariant rows, getLine;
+		if (!FindSenrenLineBinding(owner, rows, getLine)) return false;
+		tjs_int line = 0;
+		if (::krkr_exact_proof::FindPendingSavePointLine(rows.AsObjectNoAddRef(), ra[-3].AsInteger(), line) && line > 0)
+		{
+			if (krkrsdl2_perf_enabled() || ::krkr_exact_proof::SavePointSlotEnabled())
+			{
+				selectedRows = rows;
+				selectedMethod = getLine;
+			}
+			ra[-4] = line;
+			return true;
+		}
+	} catch (...) {
+		selectedRows.Clear();
+		selectedMethod.Clear();
+		// This is only a hint.
+	}
+	return false;
+}
+#endif
+
 tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 	tTJSVariant **args, tjs_int numargs, tTJSVariant *result)
 {
@@ -1177,6 +1286,22 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 		tTJSVariant *da = DataArea;
 
 		bool flag = false;
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+		const auto *senrenSavePointJump =
+			SenrenSavePointRole == SavePointRole::GoToPoint ? CodeArea + 147 : nullptr;
+		const bool traceSavePoint = senrenSavePointJump && krkrsdl2_perf_enabled();
+		const auto *senrenPlayRead = SenrenSavePointRole == SavePointRole::Play &&
+			(krkrsdl2_perf_enabled() || ::krkr_exact_proof::SavePointMultiSlotEnabled()) ? CodeArea + 331 : nullptr;
+		using SavePointClock = std::chrono::steady_clock;
+		SavePointClock::time_point hintStart{}, scanStart{};
+		unsigned savePointReads = 0;
+		bool usedSavePointHint = false;
+		tTJSVariant savePointRows, savePointMethod;
+		const bool enteredSavePointGetLine = SenrenSavePointRole == SavePointRole::GetLine &&
+			SavePointGetLine && !SavePointGetLine->Entered && SavePointGetLine->Method == this &&
+			ra[-1].Type() == tvtObject && SavePointGetLine->Owner == ra[-1].AsObjectNoAddRef();
+		if (enteredSavePointGetLine) SavePointGetLine->Entered = true;
+#endif
 
 #ifdef ENABLE_DEBUGGER
 		tjs_int cur_line_no = -1;
@@ -1287,7 +1412,18 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				if(!flag)
 					TJS_ADD_VM_CODE_ADDR(code, code[1]);
 				else
+				{
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+					if (code == senrenSavePointJump)
+					{
+						if (traceSavePoint) hintStart = SavePointClock::now();
+						if (::krkr_exact_proof::SavePointIndexEnabled())
+							usedSavePointHint = TryAdvanceSenrenSavePoint(ra, savePointRows, savePointMethod);
+						if (traceSavePoint) scanStart = SavePointClock::now();
+					}
+#endif
 					code += 2;
+				}
 				break;
 
 			case VM_JMP:
@@ -1476,6 +1612,63 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				break;
 
 			case VM_CALLD:
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+				if (traceSavePoint && code == CodeArea + 149) ++savePointReads;
+				if (senrenSavePointJump && code == CodeArea + 149 && savePointRows.Type() == tvtObject)
+				{
+					::krkr_exact_proof::SavePointSlotScope slot(savePointRows.AsObjectNoAddRef(),
+						static_cast<tjs_int>(ra[-4].AsInteger()));
+					SavePointGetLineCall getLine(savePointMethod.AsObjectNoAddRef(), ra[-1].AsObjectNoAddRef());
+					code += CallFunctionDirect(ra, code, args, numargs);
+					savePointRows.Clear();
+					savePointMethod.Clear();
+					break;
+				}
+				if (code == senrenPlayRead)
+				{
+					const auto &index = TJS_GET_VM_REG(ra, code[5]);
+					if (ra[-1].Type() == tvtObject && index.Type() == tvtInteger &&
+						index.AsInteger() >= 0 && index.AsInteger() <= std::numeric_limits<tjs_int>::max())
+					{
+						tTJSVariant rows, method;
+						auto *owner = ra[-1].AsObjectNoAddRef();
+						if (FindSenrenLineBinding(owner, rows, method))
+						{
+							constexpr auto play = ::krkr_exact_proof::SavePointAccess::Play;
+							::krkr_exact_proof::SavePointSlotScope slot(rows.AsObjectNoAddRef(),
+								static_cast<tjs_int>(index.AsInteger()), play);
+							SavePointGetLineCall getLine(method.AsObjectNoAddRef(), owner, play);
+							code += CallFunctionDirect(ra, code, args, numargs);
+							break;
+						}
+					}
+				}
+				if (traceSavePoint && code == CodeArea + 214 && savePointReads)
+				{
+					const auto line = ra[-4].AsInteger();
+					const auto point = ra[7].AsInteger(); // row[SAVE_POINT]
+					const auto target = ra[-3].AsInteger();
+					// VM_CALLD's first argument is its translated operand at code[5].
+					const auto &state = TJS_GET_VM_REG(ra, code[5]);
+					const auto stateType = state.Type();
+					const auto stateInt = stateType == tvtInteger ? state.AsInteger() : 0;
+					const auto restoreStart = SavePointClock::now();
+					code += CallFunctionDirect(ra, code, args, numargs);
+					const auto restoreEnd = SavePointClock::now();
+					char stateLabel[32];
+					if (stateType == tvtInteger)
+						std::snprintf(stateLabel, sizeof(stateLabel), "%lld", static_cast<long long>(stateInt));
+					else
+						std::snprintf(stateLabel, sizeof(stateLabel), "type-%d", static_cast<int>(stateType));
+					using Ms = std::chrono::duration<double, std::milli>;
+					KRKRNS_LOG_DEFERRED("[psb-save-point] hint=%d line=%lld checkpoint=%lld target=%lld state=%s get-line=%u hint-ms=%.3f scan-ms=%.3f restore-ms=%.3f",
+						usedSavePointHint ? 1 : 0, static_cast<long long>(line),
+						static_cast<long long>(point), static_cast<long long>(target),
+						stateLabel, savePointReads, Ms(scanStart - hintStart).count(),
+						Ms(restoreStart - scanStart).count(), Ms(restoreEnd - restoreStart).count());
+					break;
+				}
+#endif
 				code += CallFunctionDirect(ra, code, args, numargs);
 				break;
 
@@ -1484,6 +1677,16 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				break;
 
 			case VM_GPD:
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+				if (enteredSavePointGetLine && code == CodeArea + 21 &&
+					SavePointGetLine->Access == ::krkr_exact_proof::SavePointAccess::Play)
+				{
+					::krkr_exact_proof::SavePointNamedLookupScope namedLookup;
+					GetPropertyDirect(ra, code, 0);
+					code += 4;
+					break;
+				}
+#endif
 				GetPropertyDirect(ra, code, 0);
 				code += 4;
 				break;
@@ -1514,6 +1717,35 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				break;
 
 			case VM_GPI:
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+				if (enteredSavePointGetLine && code == CodeArea + 33)
+				{
+					auto &receiver = TJS_GET_VM_REG(ra, code[2]);
+					auto &key = TJS_GET_VM_REG(ra, code[3]);
+					const bool trace = krkrsdl2_perf_enabled();
+					const auto start = trace ? SavePointClock::now() : SavePointClock::time_point{};
+					const bool inRange = key.Type() == tvtInteger && key.AsInteger() >= 0 &&
+						key.AsInteger() <= std::numeric_limits<tjs_int>::max();
+					const auto line = inRange ? static_cast<tjs_int>(key.AsInteger()) : -1;
+					const auto access = SavePointGetLine->Access;
+					bool early = false;
+					if (receiver.Type() == tvtObject && inRange)
+					{
+						const auto closure = receiver.AsObjectClosureNoAddRef();
+						early = ::krkr_exact_proof::TryReadScopedSavePointSlot(closure.Object,
+							closure.ObjThis ? closure.ObjThis : ra[-1].AsObjectNoAddRef(), 0,
+							line, TJS_GET_VM_REG(ra, code[1]));
+					}
+					if (!early) GetPropertyIndirect(ra, code, 0);
+					if (trace)
+						KRKRNS_LOG_DEFERRED("[psb-save-point-slot-getline] origin=%s line=%d early=%d property-ms=%.3f",
+							access == ::krkr_exact_proof::SavePointAccess::Play ? "play" : "restore",
+							static_cast<int>(line), early,
+							std::chrono::duration<double, std::milli>(SavePointClock::now() - start).count());
+					code += 4;
+					break;
+				}
+#endif
 				GetPropertyIndirect(ra, code, 0);
 				code += 4;
 				break;
@@ -3300,32 +3532,38 @@ void tTJSInterCodeContext::RegisterObjectMember(iTJSDispatch2 * dest)
 	// called when new object is to be created.
 	// a class to receive member callback from class
 
-	class tCallback : public tTJSDispatch
+	class tCallback : public tTJSMemberCopyCallback
 	{
 	public:
 		iTJSDispatch2 * Dest; // destination object
+		void CopyMembers(const tTJSCustomObject &source) override
+		{
+			source.EnumStoredMembers([this](tTJSVariantString *name,
+				tjs_uint32 flags, const tTJSVariant &value) { Copy(name, flags, value); });
+		}
+		void Copy(tTJSVariantString *name, tjs_uint32 flags, const tTJSVariant &value,
+			tTJSVariant *originalName = nullptr)
+		{
+			if(flags & TJS_STATICMEMBER) return;
+
+			// Keep the name and value alive across a destination's missing handler.
+			tTJSString heldName(name);
+			tTJSVariant heldValue = value;
+			if(heldValue.Type() == tvtObject) heldValue.ChangeClosureObjThis(Dest);
+			const tjs_uint32 setFlags = TJS_MEMBERENSURE | TJS_IGNOREPROP | flags;
+			if(Dest->PropSetByVS(setFlags, name, &heldValue, Dest) == TJS_E_NOTIMPL)
+				Dest->PropSet(setFlags, originalName ? originalName->GetString() : heldName.c_str(),
+					NULL, &heldValue, Dest);
+		}
 		tjs_error TJS_INTF_METHOD FuncCall(
 			tjs_uint32 flag, const tjs_char * membername, tjs_uint32 *hint,
 			tTJSVariant *result, tjs_int numparams, tTJSVariant **param,
 			iTJSDispatch2 *objthis)
 		{
 			// *param[0] = name   *param[1] = flags   *param[2] = value
-			tjs_uint32 flags = (tjs_int)*param[1];
+			const tjs_uint32 flags = (tjs_int)*param[1];
 			if(!(flags & TJS_STATICMEMBER))
-			{
-				tTJSVariant val = *param[2];
-				if(val.Type() == tvtObject)
-				{
-					// change object's objthis if the object's objthis is null
-//					if(val.AsObjectThisNoAddRef() == NULL)
-						val.ChangeClosureObjThis(Dest);
-				}
-
-				if(Dest->PropSetByVS(TJS_MEMBERENSURE|TJS_IGNOREPROP|flags,
-					param[0]->AsStringNoAddRef(), &val, Dest) == TJS_E_NOTIMPL)
-					Dest->PropSet(TJS_MEMBERENSURE|TJS_IGNOREPROP|flags,
-					param[0]->GetString(), NULL, &val, Dest);
-			}
+				Copy(param[0]->AsStringNoAddRef(), flags, *param[2], param[0]);
 			if(result) *result = (tjs_int)(1); // returns true
 			return TJS_S_OK;
 		}

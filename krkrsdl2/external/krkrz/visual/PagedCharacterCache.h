@@ -15,6 +15,14 @@ class tTVPPagedCharacterCache
     std::array<std::unique_ptr<Entry[]>, 256> Pages{};
 
 public:
+    std::size_t AllocatedPages() const
+    {
+        std::size_t count = 0;
+        for (const auto &page : Pages)
+            if (page) ++count;
+        return count;
+    }
+
     Entry &operator[](std::uint16_t code)
     {
         auto &page = Pages[code >> 8];

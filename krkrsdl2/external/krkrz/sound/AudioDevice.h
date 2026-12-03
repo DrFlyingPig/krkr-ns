@@ -52,6 +52,8 @@ public:
 	virtual void StartStream() = 0;
 	virtual void StopStream() = 0;
 	virtual void AbortStream() = 0;
+	// Suspend or resume the same stream while retaining its queue and cursor.
+	virtual bool SetStreamPaused(bool) { return false; }
 
 	virtual tjs_uint32 GetQueuedCount() const = 0;
 	virtual tjs_uint64 GetSamplesPlayed() const = 0;

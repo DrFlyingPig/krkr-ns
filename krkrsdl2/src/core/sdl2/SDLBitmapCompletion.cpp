@@ -34,6 +34,14 @@ void TVPSDLBitmapCompletion::BeginCompletion()
 #endif
 }
 
+void TVPSDLBitmapCompletion::AddUpdateRect(const tTVPRect& rect)
+{
+	// A cleared rectangle has its coordinates at the origin. Start with
+	// the first write so a small lower-right update stays small.
+	if (update_rect.is_empty()) update_rect = rect;
+	else update_rect.do_union(rect);
+}
+
 bool TVPSDLBitmapCompletion::SyncSurface()
 {
 #ifdef __SWITCH__
@@ -123,8 +131,7 @@ bool TVPSDLBitmapCompletion::NotifyGPUCompleted(iTVPLayerManager* manager,
 	residentFrame_ = std::move(frame);
 	surfaceStale_ = true;
 	forceCPUUpload_ = true;
-	tTVPRect dirty = cliprect;
-	update_rect.do_union(dirty);
+	AddUpdateRect(cliprect);
 	return true;
 }
 #endif
@@ -227,10 +234,8 @@ void TVPSDLBitmapCompletion::NotifyBitmapCompleted(iTVPLayerManager * manager,
 				surface->w, surface->h);
 		}
 #endif
-		tTVPRect r;
-		r.set_offsets(copied.x, copied.y);
-		r.set_size(copied.w, copied.h);
-		update_rect.do_union(r);
+		AddUpdateRect(tTVPRect(copied.x, copied.y,
+			copied.x + copied.w, copied.y + copied.h));
 		krkrsdl2_perf_bytes(KrkrNSPerfOp::SurfaceCopy,
 			static_cast<std::uint64_t>(copied.w) * copied.h * 4);
 	}

@@ -1,0 +1,497 @@
+// Used by the Switch KAG parser for the matching settings scenario.
+class KrkrNSSettingsPageLoad {
+    var record, loader, reused = false;
+
+    function KrkrNSSettingsPageLoad(pageRecord, originalLoader) {
+        record = pageRecord;
+        loader = originalLoader;
+    }
+
+    function load(layer, args) {
+        if (layer !== record.layer) return loader(layer, args);
+        var key = typeof(args.storage) == "String" ? args.storage : void;
+        if (record.result !== void && key !== void && record.storage === key) {
+            reused = true;
+            return record.result;
+        }
+        var result = loader(layer, args);
+        record.storage = key;
+        record.result = result;
+        return result;
+    }
+}
+
+// Prototype for the stock option layout. Each batch still uses the game's
+// uiloadEntry and native/script control constructors.
+class KrkrNSSettingsBuild {
+    var layer, manager, args, original, parsed, factories, bodyEvals;
+    var names = [], position = 0, marker = %[message: "Settings layout boundary"];
+    var held = [], images, linkStart, firstOrder;
+    var visibility = false, preludeStopped = false, batchStopped = false;
+
+    function KrkrNSSettingsBuild(target) {
+        layer = target;
+        original = global.uiload;
+    }
+
+    function capture(target, tag) {
+        if (target !== layer) return original(target, tag);
+        manager = Current;
+        args = tag;
+        throw marker;
+    }
+
+    function intercept() {
+        global.uiload = capture;
+        try {
+            kag.tagHandlers.syspage(%[tagname: "syspage", uiload: true, page: "fore"]);
+        } catch (e) {
+            global.uiload = original;
+            if (e !== marker) throw e;
+            return;
+        }
+        global.uiload = original;
+        throw new Exception("Settings layout was not intercepted");
+    }
+
+    function stopAfterPrelude(target) {
+        linkStart = firstOrder(target);
+        preludeStopped = true;
+        throw marker;
+    }
+
+    function stopAfterBatch(target, order) {
+        batchStopped = true;
+        throw marker;
+    }
+
+    function skipBase(target, name, part, tag) {}
+
+    function prepare() {
+        parsed = global.uiloadParse(args);
+        if (parsed === void || !(parsed.names instanceof "Array") ||
+            !(parsed.order instanceof "Array") || parsed.result["base"]["class"] !== "base" ||
+            parsed.result["base"].x !== 0 || parsed.result["base"].y !== 0 ||
+            parsed.evals.pre !== void || parsed.evals.funcs !== void ||
+            parsed.evals.elm !== void ||
+            (args.partexcept !== void && args.partexcept != "")) return false;
+
+        factories = global.uiEntryFuncs;
+        if (factories === void || factories._preorder === void ||
+            factories._reorder === void || factories.base === void) return false;
+        for (var i = 0; i < parsed.names.count; ++i) names.push(parsed.names[i]);
+        if (parsed.holdimage !== void) {
+            images = global.uiloadPartsImage(null, layer);
+            for (var i = parsed.holdimage.count - 1; i >= 0; --i) {
+                images.hold(parsed.holdimage[i]);
+                held.push(parsed.holdimage[i]);
+            }
+        }
+
+        firstOrder = factories._preorder;
+        factories._preorder = stopAfterPrelude;
+        try {
+            global.uiloadEntry(layer, names, parsed.result, args, factories, parsed.evals, parsed.order);
+        } catch (e) {
+            factories._preorder = firstOrder;
+            if (e !== marker) throw e;
+        }
+        factories._preorder = firstOrder;
+        if (!preludeStopped) throw new Exception("Settings layout prelude did not stop");
+        bodyEvals = %[];
+        (Dictionary.assign incontextof bodyEvals)(parsed.evals, 1);
+        delete bodyEvals.names;
+        delete bodyEvals.base;
+        visibility = layer.visible;
+        layer.visible = false;
+        return true;
+    }
+
+    function loadBatch(batch) {
+        var base = factories.base;
+        var reorder = factories._reorder;
+        factories.base = skipBase;
+        factories._reorder = stopAfterBatch;
+        batchStopped = false;
+        try {
+            global.uiloadEntry(layer, batch, parsed.result, args, factories, bodyEvals, void);
+        } catch (e) {
+            factories.base = base;
+            factories._reorder = reorder;
+            if (e !== marker) throw e;
+        }
+        factories.base = base;
+        factories._reorder = reorder;
+        if (!batchStopped) throw new Exception("Settings layout batch did not stop");
+    }
+
+    function pump() {
+        var batch = ["base"];
+        var controls = 0;
+        while (position < names.count && batch.count < 33 && controls < 8) {
+            var name = names[position++];
+            if (name === "base") continue;
+            batch.push(name);
+            var part = parsed.result[name];
+            if (part !== void && part["class"] != "" && part["class"] != "cref" &&
+                part["class"] != "part") ++controls;
+        }
+        layer.visible = visibility;
+        if (batch.count > 1) kag.__krkrnsLoadSettingsLayout(loadBatch, batch);
+        visibility = layer.visible;
+        layer.visible = false;
+        return position >= names.count;
+    }
+
+    function releaseImages() {
+        for (var i = 0; i < held.count; ++i) images.release(held[i]);
+        held.clear();
+        images = void;
+    }
+
+    function finishElements() {
+        layer.visible = visibility;
+        factories._reorder(layer, linkStart);
+        global.uiloadEvals(layer, parsed.evals.base, parsed.result, "base", args.callctx);
+        layer.clearRedrawTextState();
+        releaseImages();
+        return parsed.result;
+    }
+
+    function originalLayout(unused) {
+        return original(layer, args);
+    }
+
+    function finishHooks() {
+        kag.tagHandlers.current(%[page: args.page, layer: args.layer]);
+        manager._callDialogFunction("onUiloaded", "uiloaded", args, parsed.result);
+        Current.action("update");
+    }
+}
+
+class KrkrNSSettingsTabs {
+    var active, window, inputSerial;
+    var inactive = [];
+    var atlasTimer, atlasIndex;
+    var pending, buildTrigger, slicesEnabled = true;
+    var resumeTarget, resumeAssign;
+
+    function restoreResumeCopy() {
+        if (resumeTarget !== void && isvalid resumeTarget)
+            resumeTarget.assignComp = resumeAssign;
+        resumeTarget = resumeAssign = void;
+    }
+
+    function assignResumeComp() {
+        var target = resumeTarget;
+        var assign = resumeAssign incontextof target;
+        restoreResumeCopy();
+        var source = target.comp;
+        var links = source.links;
+        var linkCount = source.numLinks;
+        // The destination's controls are about to be freed or rebuilt.
+        // Copy the visual state with the controls still on the front page.
+        source.links = [];
+        source.numLinks = 0;
+        try {
+            assign();
+        } catch (e) {
+            source.links = links;
+            source.numLinks = linkCount;
+            throw e;
+        }
+        source.links = links;
+        source.numLinks = linkCount;
+    }
+
+    function prepareResumeCopy() {
+        close();
+        if (Current.layerName !== "message1") return;
+        prepareMessageCopy(1);
+    }
+
+    function prepareMessageCopy(index) {
+        var source = kag.fore.messages[index];
+        var target = kag.back.messages[index];
+        if (!(isvalid source) || !(isvalid target) || target.comp !== source ||
+            source.numLinks <= 0 || typeof(source.links) != "Object" ||
+            typeof(target.assignComp) != "Object") return;
+        if (typeof(kag.allActions) == "Object" && kag.allActions !== null &&
+            kag.allActions[string(target)] !== void) return;
+        resumeTarget = target;
+        resumeAssign = target.assignComp;
+        target.assignComp = assignResumeComp incontextof this;
+    }
+
+    function stopBuildTrigger() {
+        if (buildTrigger !== void) {
+            invalidate buildTrigger;
+            buildTrigger = void;
+        }
+    }
+
+    function cancelBuild(resume) {
+        if (pending === void) return;
+        var job = pending;
+        pending = void;
+        stopBuildTrigger();
+        job.build.releaseImages();
+        if (window === kag && window.fore.messages[1] === job.front) {
+            window.fore.messages[1] = job.shown;
+            job.back.setCompLayer(job.shown);
+            job.shown.setCompLayer(job.back);
+            window.reorderLayers(0, 1);
+            if (resume) {
+                Current.page = active.page;
+                job.shown.setSelProcessLock(0);
+                job.shown.unlockMotion();
+                inputSerial = window.__krkrnsInputSerial;
+            }
+        }
+        if (isvalid job.front) invalidate job.front;
+        if (resume) job.conductor.trigger("__krkrnsSettingsLayoutReady");
+    }
+
+    function publishBuild(job, result) {
+        inactive.push(active);
+        job.shown.visible = false;
+        job.shown.setCompLayer(null);
+        active = %[page: job.page, layer: job.front, storage: job.build.args.storage, result: result];
+        window.reorderLayers(0, 1);
+        kag.__krkrnsLoadSettingsLayout(job.build.finishHooks, void);
+        inputSerial = window.__krkrnsInputSerial;
+    }
+
+    function pumpBuild() {
+        var job = pending;
+        if (job === void) return;
+        if (window !== kag || kag.conductor !== job.conductor) {
+            cancelBuild(false);
+            return;
+        }
+        if (Current !== job.build.manager || window.fore.messages[1] !== job.front ||
+            window.__krkrnsInputSerial !== job.input || Current.page !== job.page) {
+            cancelBuild(true);
+            return;
+        }
+        var result;
+        try {
+            if (!job.build.pump()) {
+                buildTrigger.trigger();
+                return;
+            }
+            result = kag.__krkrnsLoadSettingsLayout(job.build.finishElements, void);
+        } catch (e) {
+            Debug.message("[settings-slice] build failed: " + e.message);
+            slicesEnabled = false;
+            cancelBuild(true);
+            return;
+        }
+        pending = void;
+        stopBuildTrigger();
+        publishBuild(job, result);
+        Debug.message("[settings-slice] ready page=" + job.page);
+        job.conductor.trigger("__krkrnsSettingsLayoutReady");
+    }
+
+    function startBuild(page, shown, front) {
+        var back = window.back.messages[1];
+        var build = new KrkrNSSettingsBuild(front);
+        var job = %[page:page, shown:shown, front:front, back:back, build:build,
+            input:window.__krkrnsInputSerial, conductor:kag.conductor];
+        pending = job;
+        front.visible = false;
+        front.setCompLayer(back);
+        back.setCompLayer(front);
+        window.fore.messages[1] = front;
+        var useSlices, result;
+        try {
+            build.intercept();
+            useSlices = build.prepare();
+            if (!useSlices) {
+                // No sliced constructors ran. Keep prepared onUiload args
+                // and finish through the original loader and hooks.
+                result = kag.__krkrnsLoadSettingsLayout(build.originalLayout, void);
+            }
+        } catch (e) {
+            Debug.message("[settings-slice] preparation failed: " + e.message);
+            slicesEnabled = false;
+            back.setCompLayer(shown);
+            window.fore.messages[1] = shown;
+            build.releaseImages();
+            pending = void;
+            return 1;
+        }
+
+        if (!useSlices) {
+            build.parsed = %[result:result];
+            pending = void;
+            publishBuild(job, result);
+            return 0;
+        }
+
+        buildTrigger = new AsyncTrigger(this, "pumpBuild");
+        buildTrigger.mode = atmAtIdle;
+        job.conductor.wait(%[__krkrnsSettingsLayoutReady: function() {}]);
+        buildTrigger.trigger();
+        Debug.message("[settings-slice] started page=" + page);
+        return -2;
+    }
+
+    function stopAtlasWarmup() {
+        if (atlasTimer !== void) {
+            invalidate atlasTimer;
+            atlasTimer = void;
+        }
+    }
+
+    function warmNextAtlas() {
+        // Bound main-thread storage checks to one atlas per timer event.
+        // The worker does the image decoding.
+        var more = false;
+        try {
+            if (window === kag) more = window.__krkrnsWarmSettingsAtlas(atlasIndex++);
+        } catch (e) {}
+        if (!more) stopAtlasWarmup();
+    }
+
+    function discardInactive() {
+        for (var i = 0; i < inactive.count; i++) {
+            var layer = inactive[i].layer;
+            if (isvalid layer) invalidate layer;
+        }
+        inactive.clear();
+    }
+
+    function close() {
+        restoreResumeCopy();
+        cancelBuild(false);
+        stopAtlasWarmup();
+        discardInactive();
+        active = void;
+        window = void;
+    }
+
+    function loadPage(page, record) {
+        var args = %[tagname: "syspage", uiload: true, page: page];
+        var load = function(tag) { return kag.tagHandlers.syspage(tag); };
+        if (record === void) {
+            return kag.__krkrnsLoadSettingsLayout(load, args);
+        }
+
+        // The game performs onUiload, onUiloaded and update through this tag.
+        // A cache hit supplies the original layout result to those same hooks.
+        var original = global.uiload;
+        var request = new KrkrNSSettingsPageLoad(record, original);
+        global.uiload = request.load;
+        var status;
+        try {
+            status = kag.__krkrnsLoadSettingsLayout(load, args);
+        } catch (e) {
+            global.uiload = original;
+            throw e;
+        }
+        global.uiload = original;
+
+        if (request.reused) {
+            // A departing button locks its page as it posts the scenario jump.
+            record.layer.setSelProcessLock(0);
+            record.layer.unlockMotion();
+            Current.action("reloadHelp", false);
+            Debug.message("[settings-layout] reused page=" + record.page);
+        }
+        inputSerial = window.__krkrnsInputSerial;
+        return status;
+    }
+
+    function open() {
+        close();
+        if (Current.layerName === "message1") {
+            window = kag;
+            active = %[page: Current.page, layer: window.back.messages[1]];
+        }
+        var status = loadPage("back", active);
+        if (window === kag) {
+            atlasIndex = 0;
+            atlasTimer = new Timer(this, "warmNextAtlas");
+            atlasTimer.interval = 48;
+            atlasTimer.capacity = 1;
+            atlasTimer.enabled = true;
+        }
+        return status;
+    }
+
+    function redraw() {
+        discardInactive();
+        if (window === kag && Current.layerName === "message1")
+            active = %[page: Current.page, layer: window.fore.messages[1]];
+        else
+            active = void;
+        loadPage("fore", active);
+    }
+
+    function switchPage() {
+        if (window !== kag || Current.layerName !== "message1") {
+            close();
+            loadPage("fore", void);
+            return 0;
+        }
+
+        var page = Current.page;
+        var shown = window.fore.messages[1];
+        // The tab press is one input. Any preceding control input or resize
+        // makes the previous pages ineligible for reuse.
+        if (active === void || active.layer !== shown || active.result === void ||
+            page === active.page || window.__krkrnsInputSerial !== inputSerial + 1 ||
+            typeof(window.MessageLayer) == "undefined") {
+            redraw();
+            return 0;
+        }
+
+        var next = void;
+        for (var i = 0; i < inactive.count; i++) {
+            if (inactive[i].page !== page) continue;
+            next = inactive[i];
+            inactive.erase(i);
+            break;
+        }
+        if (inactive.count == 2) {
+            invalidate inactive[0].layer;
+            inactive.erase(0);
+        }
+        if (next === void) {
+            // Match the class selected by KAGWindow.allocateMessageLayers.
+            var layerClass = window.MessageLayer;
+            var fresh = new layerClass(window, shown.parent, shown.name, 1, true);
+            fresh.clear();
+            if (slicesEnabled && (Current.storage === "option_4text" ||
+                Current.storage === "option_5sound1" || Current.storage === "option_8keyboard1")) {
+                var status = startBuild(page, shown, fresh);
+                if (status !== 1) return status;
+                invalidate fresh;
+                fresh = new layerClass(window, shown.parent, shown.name, 1, true);
+                fresh.clear();
+            }
+            next = %[page: page, layer: fresh];
+        }
+
+        inactive.push(active);
+        shown.visible = false;
+        shown.setCompLayer(null);
+
+        var front = next.layer;
+        var back = window.back.messages[1];
+        front.setCompLayer(back);
+        back.setCompLayer(front);
+        window.fore.messages[1] = front;
+        window.reorderLayers(0, 1);
+        if (next.result !== void) front.visible = true;
+        active = next;
+        loadPage("fore", active);
+        return 0;
+    }
+}
+
+if (typeof(global.__krkrnsSettingsTabs) == "undefined")
+    global.__krkrnsSettingsTabs = new KrkrNSSettingsTabs();
+kag.tagHandlers.krkrnssettingsswitch = global.__krkrnsSettingsTabs.switchPage;

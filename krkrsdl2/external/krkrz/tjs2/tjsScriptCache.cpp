@@ -15,6 +15,9 @@
 #include "tjsScriptCache.h"
 #include "tjsScriptBlock.h"
 #include "tjsByteCodeLoader.h"
+#ifdef __SWITCH__
+#include "UtilStreams.h"
+#endif
 
 #define TJS_SCRIPT_CACHE_MAX 64
 
@@ -35,6 +38,37 @@ tTJSScriptCache::tTJSScriptCache(tTJS *owner)
 tTJSScriptCache::~tTJSScriptCache()
 {
 }
+#ifdef __SWITCH__
+bool tTJSScriptCache::EvalFontProperty(const ttstr &source, iTJSDispatch2 *context)
+{
+	// PreRenderFontEx generates these declarations for every UI layer. Keep
+	// the compiled bytes and let the VM create a new property for each font.
+	if (!context || source.GetLen() < 100 || source.c_str()[0] != TJS_W('p')) return false;
+#define FONT_PROPERTY(name) TJS_W("property " #name " { getter { return __propertyHook._" #name "; } " \
+	"setter(v) { with (__propertyHook) { ." #name " =  .__" #name "('" #name "', ._" #name " = v); } } }")
+	constexpr const tjs_char *properties[] = {
+		FONT_PROPERTY(face), FONT_PROPERTY(height), FONT_PROPERTY(angle),
+		FONT_PROPERTY(bold), FONT_PROPERTY(italic),
+	};
+#undef FONT_PROPERTY
+	static_assert(std::size(properties) == std::tuple_size<decltype(FontPropertyByteCode)>::value);
+	for (size_t index = 0; index < std::size(properties); ++index)
+	{
+		if (TJS_strcmp(source.c_str(), properties[index]) != 0) continue;
+		auto &bytes = FontPropertyByteCode[index];
+		if (bytes.empty())
+		{
+			tTVPMemoryStream stream;
+			Owner->CompileScript(source.c_str(), &stream, false, false, true);
+			const auto *begin = static_cast<const tjs_uint8 *>(stream.GetInternalBuffer());
+			bytes.assign(begin, begin + stream.GetSize());
+		}
+		LoadByteCode(bytes.data(), bytes.size(), nullptr, context, nullptr);
+		return true;
+	}
+	return false;
+}
+#endif
 //---------------------------------------------------------------------------
 void tTJSScriptCache::ExecScript(const tjs_char *script, tTJSVariant *result,
 		iTJSDispatch2 * context,
@@ -116,8 +150,9 @@ void tTJSScriptCache::EvalExpression(const tjs_char *expression,
 	{
 		// found in cache
 
-		// execute script block in cache
-		holder->GetObjectNoAddRef()->ExecuteTopLevelScript(result, context);
+		// A nested eval can evict this entry while the block is executing.
+		tScriptBlockHolder executing(*holder);
+		executing.GetObjectNoAddRef()->ExecuteTopLevelScript(result, context);
 		return;
 	}
 
@@ -173,6 +208,9 @@ void tTJSScriptCache::EvalExpression(const ttstr &expression, tTJSVariant *resul
 		return;
 	}
 
+#ifdef __SWITCH__
+	if (!result && EvalFontProperty(expression, context)) return;
+#endif
 	// search through script block cache
 	tScriptCacheData data;
 	data.Script = expression;
@@ -187,8 +225,8 @@ void tTJSScriptCache::EvalExpression(const ttstr &expression, tTJSVariant *resul
 	{
 		// found in cache
 
-		// execute script block in cache
-		holder->GetObjectNoAddRef()->ExecuteTopLevelScript(result, context);
+		tScriptBlockHolder executing(*holder);
+		executing.GetObjectNoAddRef()->ExecuteTopLevelScript(result, context);
 		return;
 	}
 

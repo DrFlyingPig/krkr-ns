@@ -77,6 +77,7 @@ extern unsigned krkrsdl2_autocycle_round_count();
 extern ttstr krkrsdl2_prepare_xp3_game(const ttstr &game_directory, const ttstr &selected);
 extern void krkrsdl2_mount_xp3_resources();
 extern bool krkrsdl2_can_launch_game();
+extern bool krkrsdl2_game_mode;
 extern bool TVPTerminateOnWindowClose;
 
 // Match Kirikiroid2's TVPExecuteStartupScript: a failed patch stops that
@@ -901,7 +902,13 @@ static tTVPAtExit TVPClearArchiveCacheAtExit
 	(TVP_ATEXIT_PRI_SHUTDOWN, TVPClearArchiveCache);
 // KRKR-ns: exported for the "end game session -> back to launcher" path, which
 // must not keep the finished game's archives open.
-void krkrsdl2_clear_archive_cache() { TVPClearArchiveCache(); }
+void krkrsdl2_clear_archive_cache()
+{
+#ifdef __SWITCH__
+	TVPClearBgm27SegmentPreparation();
+#endif
+	TVPClearArchiveCache();
+}
 //---------------------------------------------------------------------------
 //---------------------------------------------------------------------------
 
@@ -1945,6 +1952,9 @@ ttstr TVPGetPlacedPath(const ttstr & name)
 	// search path and return the path which the "name" is placed.
 	// returned name is normalized. returns empty string if the storage is not
 	// found.
+	// FindAndTouch changes the lookup cache's LRU order. The image loader
+	// also opens resources while the main thread is resolving its next image.
+	tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 	if(!TVPClearAutoPathCacheCallbackInit)
 	{
 		TVPAddCompactEventHook(&TVPClearAutoPathCacheCallback);
@@ -1953,8 +1963,6 @@ ttstr TVPGetPlacedPath(const ttstr & name)
 
 	ttstr * incache = TVPAutoPathCache.FindAndTouch(name);
 	if(incache) return *incache; // found in cache
-
-	tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 
 	ttstr normalized(TVPNormalizeStorageName(name));
 
@@ -2294,11 +2302,9 @@ tTJSBinaryStream * TVPCreateStream(const ttstr & _name, tjs_uint32 flags)
 //---------------------------------------------------------------------------
 void TVPClearStorageCaches()
 {
-#ifdef KRKRNS_RETAIN_AUTOPATH_INDEX
-	// Also called by directory/file operations and plugins without an outer
-	// stream lock. Serialize invalidation with worker index validation/build.
+	// Directory and plugin operations may have no outer stream lock.
+	// Serialize invalidation with lookup and worker stream creation.
 	tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
-#endif
 	// clear all storage related caches.  The auto-path TABLE survives: this
 	// runs on every write-mode stream open and every directory change, and the
 	// table depends only on the auto-path list, which neither touches.  Wiping
@@ -3314,6 +3320,15 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/canLaunchGame)
 	return TJS_S_OK;
 }
 TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/canLaunchGame)
+//----------------------------------------------------------------------
+TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/requestLauncherExit)
+{
+	// Let the launcher callback unwind before final teardown. Game scripts
+	// keep their own startup guard and return-to-launcher behavior.
+	if (!krkrsdl2_game_mode) TVPTerminateAsync();
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/requestLauncherExit)
 //----------------------------------------------------------------------
 #endif
 TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/launchXP3)

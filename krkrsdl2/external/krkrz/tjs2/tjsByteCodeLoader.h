@@ -113,7 +113,7 @@ public:
 
 private:
 	void ReadDataArea( const tjs_uint8* buff, int offset, size_t size );
-	void ReadObjects( tTJSScriptBlock* block, const tjs_uint8* buff, int offset, int size );
+	void ReadObjects( tTJSScriptBlock* block, const tjs_uint8* buff, int offset, int size, bool senrenSavePoint );
 	void TranslateCodeAddress( tTJSScriptBlock* block, tjs_int32* code, const tjs_int32 size );
 };
 

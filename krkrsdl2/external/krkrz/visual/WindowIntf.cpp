@@ -20,6 +20,15 @@
 #include "DebugIntf.h"
 #include "EventIntf.h"
 #include "LayerBitmapIntf.h"
+#ifdef __SWITCH__
+#include "FreeTypeFontRasterizer.h"
+#include "GraphicsLoaderIntf.h"
+#include "GraphicsLoadThread.h"
+#include "StorageIntf.h"
+#if defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+#include "PsbFilePlugin.h"
+#endif
+#endif
 #include "LayerIntf.h"
 #include "SysInitIntf.h"
 #include "LayerManager.h"
@@ -30,6 +39,12 @@
 #endif
 
 #include "Application.h"
+
+#ifdef __SWITCH__
+extern tjs_error TVPCallSettingsLayout(const tTJSVariantClosure &load,
+	tTJSVariant *result, tTJSVariant **tag);
+extern void TVPRequestDialogueCursorCenter(tTJSNI_Window *window);
+#endif
 
 #if 0
 extern tjs_int TVPGetCursor( const ttstr & name );
@@ -464,6 +479,9 @@ void tTJSNI_BaseWindow::OnClose()
 void tTJSNI_BaseWindow::OnResize()
 {
 	if(!CanDeliverEvents()) return;
+#ifdef __SWITCH__
+	++InputSerial;
+#endif
 	if(Owner)
 	{
 		static ttstr eventname(TJS_W("onResize"));
@@ -538,6 +556,7 @@ void tTJSNI_BaseWindow::OnMouseMove(tjs_int x, tjs_int y, tjs_uint32 flags)
 	// -> MainWnd.PrimaryLayer.cursorX/cursorY) -- so log that value next to the
 	// event position.  A pad that only pushes motion events shows up here as an
 	// event position that changes while layerCursor stays where it was.
+	if (krkrsdl2_cursor_trace_enabled())
 	{
 		static int last_cx = -1, last_cy = -1, unchanged = 0;
 		tTJSNI_BaseLayer * pri = DrawDevice ? DrawDevice->GetPrimaryLayer() : NULL;
@@ -548,7 +567,7 @@ void tTJSNI_BaseWindow::OnMouseMove(tjs_int x, tjs_int y, tjs_uint32 flags)
 			last_cx = cx;
 			last_cy = cy;
 			unchanged = 0;
-			KRKRNS_LOG("[cursor] event=(%d,%d) layerCursor=(%d,%d)",
+			KRKRNS_LOG_DEFERRED("[cursor] event=(%d,%d) layerCursor=(%d,%d)",
 				(int)x, (int)y, cx, cy);
 		}
 		else unchanged++;
@@ -685,6 +704,9 @@ void tTJSNI_BaseWindow::OnMouseLeave()
 void tTJSNI_BaseWindow::OnKeyDown(tjs_uint key, tjs_uint32 shift)
 {
 	if(!CanDeliverEvents()) return;
+#ifdef __SWITCH__
+	++InputSerial;
+#endif
 	if(Owner)
 	{
 		tTJSVariant arg[2] = { (tjs_int)key, (tjs_int)shift };
@@ -736,6 +758,9 @@ void tTJSNI_BaseWindow::OnMouseWheel(tjs_uint32 shift, tjs_int delta,
 	tjs_int x, tjs_int y)
 {
 	if(!CanDeliverEvents()) return;
+#ifdef __SWITCH__
+	++InputSerial;
+#endif
 	if(Owner)
 	{
 		tTJSVariant arg[4] = { (tjs_int)shift, delta, x, y };
@@ -1556,6 +1581,83 @@ TJS_END_NATIVE_METHOD_DECL(/*func. name*/onDisplayRotate)
 //----------------------------------------------------------------------
 
 //----------------------------------------------------------------------
+#ifdef __SWITCH__
+TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsLoadSettingsLayout)
+{
+	if (numparams < 2) return TJS_E_BADPARAMCOUNT;
+	const auto &load = param[0]->AsObjectClosureNoAddRef();
+	tTVPFontFaceReuseScope faceReuse;
+	return TVPCallSettingsLayout(load, result, param + 1);
+}
+TJS_END_NATIVE_METHOD_DECL(__krkrnsLoadSettingsLayout)
+
+TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsWarmSettingsAtlas)
+{
+	if (numparams < 1) return TJS_E_BADPARAMCOUNT;
+	if (result) *result = false;
+#ifdef KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD
+	if (!Application || !Application->GetAsyncImageLoader() ||
+		TVPGetGraphicCacheLimit() < 64ULL * 1024 * 1024) return TJS_S_OK;
+
+	// These are the largest atlases in the matched settings layout.
+	// Use the same extensionless keys as the UI loader.
+	const tjs_char *const atlases[] = {
+		TJS_W("option_4text__pack"),
+		TJS_W("option_5sound1__pack"),
+		TJS_W("option_8keyboard1__pack"),
+		TJS_W("option_5sound2__pack"),
+		TJS_W("option_9gamepad__pack"),
+	};
+	const auto index = static_cast<tjs_int>(*param[0]);
+	const tjs_int count = std::size(atlases);
+	if (index < 0 || index >= count) return TJS_S_OK;
+	if (result) *result = index + 1 < count;
+
+	const ttstr storage = TVPNormalizeStorageName(atlases[index]);
+	if (TVPHasImageCache(storage, glmNormal, 0, 0, TVP_clNone)) return TJS_S_OK;
+	ttstr image;
+	tTVPGraphicHandlerType *handler = nullptr;
+	if (TVPResolveGraphicForAsyncTouch(storage, image, handler) &&
+		!TVPResolveGraphicForAsyncTouch(storage + TJS_W("_m"), image, handler) &&
+		!TVPResolveGraphicForAsyncTouch(storage + TJS_W("_p"), image, handler))
+		TVPTouchImages({storage}, 0, 0);
+#endif
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_METHOD_DECL(__krkrnsWarmSettingsAtlas)
+
+#if defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsWarmNextSceneImage)
+{
+	if (numparams < 1) return TJS_E_BADPARAMCOUNT;
+	TVPWarmKAGNextSceneImage(*param[0]);
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_METHOD_DECL(__krkrnsWarmNextSceneImage)
+#endif
+
+TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsCenterDialogueCursor)
+{
+	TJS_GET_NATIVE_INSTANCE(_this, tTJSNI_Window);
+	TVPRequestDialogueCursorCenter(_this);
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_METHOD_DECL(__krkrnsCenterDialogueCursor)
+
+// The settings dialog uses this to discard parked pages after control input.
+TJS_BEGIN_NATIVE_PROP_DECL(__krkrnsInputSerial)
+{
+	TJS_BEGIN_NATIVE_PROP_GETTER
+	{
+		TJS_GET_NATIVE_INSTANCE(_this, tTJSNI_Window);
+		*result = static_cast<tjs_int64>(_this->GetInputSerial());
+		return TJS_S_OK;
+	}
+	TJS_END_NATIVE_PROP_GETTER
+	TJS_DENY_NATIVE_PROP_SETTER
+}
+TJS_END_NATIVE_PROP_DECL(__krkrnsInputSerial)
+#endif
 TJS_BEGIN_NATIVE_PROP_DECL(visible)
 {
 	TJS_BEGIN_NATIVE_PROP_GETTER

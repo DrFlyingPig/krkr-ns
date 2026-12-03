@@ -16,6 +16,7 @@
 #include "WaveLoopManager.h"
 #include "AudioDevice.h"
 #include "SoundPlayer.h"
+#include <optional>
 
 //---------------------------------------------------------------------------
 // Constants
@@ -93,7 +94,7 @@ class tTJSNI_QueueSoundBuffer : public tTJSNI_BaseWaveSoundBuffer
 	void ResetSamplePositions();
 	void Clear();
 
-	void StartPlay();
+	void StartPlay(std::optional<tjs_uint64> position = std::nullopt);
 	void StopPlay();
 
 	void CreateSoundBuffer();

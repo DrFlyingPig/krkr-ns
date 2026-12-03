@@ -38,4 +38,10 @@ protected:
 
 tTJSNativeClass *TVPCreateNativeClass_PSBFile();
 
+#if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
+void TVPWarmKAGContinueImages();
+void TVPPreferKAGContinueImages();
+void TVPWarmKAGNextSceneImage(const ttstr &current);
+#endif
+
 #endif

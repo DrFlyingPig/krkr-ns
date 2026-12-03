@@ -30,6 +30,7 @@ struct tTVPTmpBitmapImage {
 	tjs_uint32 h;
 	tjs_int pitch;
 	tjs_uint32* buf;
+	tTVPGraphicLoadMode LoadMode = glmNormal;
 	std::vector<tTVPGraphicMetaInfoPair> * MetaInfo;
 	std::shared_ptr<tTVPAsyncTouchMemory> TouchMemory;
 	tjs_uint64 ReservedBytes = 0;
@@ -93,7 +94,8 @@ private:
 	bool PushLoadQueue(iTJSDispatch2 *owner, tTJSNI_Bitmap *bmp,
 		const ttstr &nname, const ttstr &loadname, tTVPGraphicHandlerType *handler,
 		bool touch = false,
-		const std::shared_ptr<tTVPAsyncTouchBatch>& batch = {});
+		const std::shared_ptr<tTVPAsyncTouchBatch>& batch = {},
+		tTVPGraphicLoadMode mode = glmNormal);
 	void ReportTouchBatches();
 	void ResetTouchImage(tTVPImageLoadCommand *cmd) noexcept;
 	void HandleTouchedImage(tTVPImageLoadCommand *cmd);
@@ -138,8 +140,15 @@ public:
 	 */
 	void LoadRequest( iTJSDispatch2 *owner, tTJSNI_Bitmap* bmp, const ttstr &name );
 	void TouchImages(const std::vector<ttstr> &names, tjs_uint64 limit,
-		tjs_uint64 timeout);
+		tjs_uint64 timeout, tTVPGraphicLoadMode mode);
 };
+
+#if defined(__SWITCH__) && defined(TVP_IMAGE_ENABLE_WEBP)
+// Expose the worker's private bottom-up buffer only for its own callback pair.
+bool TVPPrepareAsyncWebPOutput(void *callbackdata, tTVPGraphicSizeCallback sizecallback,
+	tTVPGraphicScanLineCallback scanlinecallback, tjs_uint width, tjs_uint height,
+	tjs_uint8 *&pixels, int &pitch);
+#endif
 
 // Resolve/copy the native handler on the registry-owning main thread. Like the
 // reference async path, this does not merge masks or discover province images.

@@ -37,7 +37,9 @@ const char* const names[] = {"graphic-load", "image-decode", "xp3-read", "disk-r
     "gpu-canvas-upload", "gpu-canvas-copy", "gpu-canvas-readback", "gpu-canvas-draw", "gpu-canvas-target-switch",
     "gpu-canvas-create", "gpu-group-render", "gpu-group-blit", "gpu-source-prepare",
     "graphic-cache-hit", "graphic-cache-store", "graphic-meta-dict",
-    "gpu-canvas-upload-flip"};
+    "gpu-canvas-upload-flip", "gpu-canvas-upload-region",
+    "emote-file-load", "emote-build-tree", "emote-script-root", "emote-decode-icon",
+    "font-measure", "font-apply", "font-face-create", "font-glyph-cache-miss"};
 static_assert(sizeof(names) / sizeof(names[0]) == OpCount, "Every operation needs a report name");
 struct Record
 {
@@ -55,6 +57,7 @@ std::atomic<std::uint64_t> cacheHit{0}, cacheMiss{0};
 thread_local KrkrNSPerfScope* top = nullptr;
 KrkrNSPerfSamples<> loopSamples, frameSamples, gapSamples, inputSamples;
 std::uint64_t lastPresent = 0, inputStart = 0;
+double latestPresentGap = -1.0;
 #ifdef KRKRNS_PERF_TEST
 std::thread::id owner;
 unsigned Domain() noexcept { return std::this_thread::get_id() == owner ? 0 : 1; }
@@ -151,7 +154,7 @@ void krkrsdl2_perf_loop(double ms, bool presented) noexcept
     if (presented)
     {
         frameSamples.Add(ms);
-        KRKRNS_LOG_DEFERRED("[perf-frame] active=%.3fms", ms);
+        KRKRNS_LOG_DEFERRED("[perf-frame] active=%.3fms gap=%.3fms", ms, latestPresentGap);
     }
 }
 void krkrsdl2_perf_input() noexcept
@@ -162,7 +165,8 @@ void krkrsdl2_perf_present() noexcept
 {
     if (!krkrsdl2_perf_enabled()) return;
     const auto now = Counter();
-    if (lastPresent && now >= lastPresent) gapSamples.Add((now - lastPresent) * Scale());
+    latestPresentGap = lastPresent && now >= lastPresent ? (now - lastPresent) * Scale() : -1.0;
+    if (latestPresentGap >= 0.0) gapSamples.Add(latestPresentGap);
     lastPresent = now;
     if (inputStart && now >= inputStart)
     {

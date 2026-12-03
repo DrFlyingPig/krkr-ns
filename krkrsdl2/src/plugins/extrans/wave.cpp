@@ -15,7 +15,7 @@
         ラスタスクロールによるトランジション
 */
 //---------------------------------------------------------------------------
-class tTVPWaveTransHandler : public iTVPDivisibleTransHandler
+class tTVPWaveTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
     //	'波' トランジションハンドラクラスの実装
 

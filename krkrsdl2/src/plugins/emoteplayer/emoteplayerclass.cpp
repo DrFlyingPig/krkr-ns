@@ -1,4 +1,4 @@
-#include "KrkrNSPaths.h"
+﻿#include "KrkrNSPaths.h"
 #include "ncbind/ncbind.hpp"
 #include "emoteplayerclass.h"
 #include "EmotePlaybackCompletion.h"
@@ -11,10 +11,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <set>
 #ifdef __SWITCH__
 #include <arm_neon.h>
+#include <atomic>
 #endif
 
 #include "tjsCommHead.h"
@@ -25,11 +27,11 @@
 #include <SDL.h>
 #if defined(__SWITCH__) && defined(KRKRNS_EMOTE_RESIDENT_READBACK)
 #include "EmoteGLRenderBackend.h"
-#include "SDLBitmapCompositor.h"
 #endif
 #if defined(__SWITCH__)
 #include "KrkrNSResourcePolicy.h"
 #include "LayerBitmapImpl.h"
+#include "SDLBitmapCompositor.h"
 #endif
 
 // Set while the engine tears a session down (SDLApplication.cpp): the window and
@@ -62,6 +64,118 @@ static std::string EmoteToUtf8(const tTJSString& value)
     TVPUtf16ToUtf8(result, value.AsStdString());
     return result;
 }
+
+#if defined(__SWITCH__)
+// These markers are diagnostic only. Fixed-step deliberately changes the
+// motion clock, so its results describe repeatable drawing work, not game FPS.
+static std::atomic<bool> g_emoteBenchEnabled{false};
+static bool EmoteBenchMarker(const char* path)
+{
+    if (FILE* f = std::fopen(path, "rb")) { std::fclose(f); return true; }
+    return false;
+}
+static bool EmoteBoundedUploadEnabled()
+{
+    if (krkrsdl2_force_software_composition()) return false;
+    static const bool enabled = [] {
+        if (EmoteBenchMarker(KRKRNS_BASE_A "/emote-full-upload.txt")) return false;
+        KRKRNS_LOG("[emote] bounded source upload enabled");
+        return true;
+    }();
+    return enabled;
+}
+// Diagnostic only: immediately undo a newly enabled revision and publish no
+// GPU frame. These results do not establish eligibility throughout lifetime.
+static void EmoteProbeExternalSnapshots(tTJSNI_Layer* layer) noexcept
+{
+    using Result = tTVPBitmap::ExternalSnapshotResult;
+    constexpr unsigned noImage = static_cast<unsigned>(Result::Count);
+    static_assert(noImage == 12, "Update snapshot probe counters when results change");
+    constexpr unsigned exception = noImage + 1;
+    static std::atomic<unsigned> counts[exception + 1]{};
+    unsigned result = noImage;
+    try
+    {
+        auto* image = layer->GetMainImage();
+        auto* bitmap = image ? image->GetBitmap() : nullptr;
+        if (bitmap) result = static_cast<unsigned>(bitmap->ProbeExternalSnapshotViews());
+    }
+    catch (...) { result = exception; }
+    counts[result].fetch_add(1, std::memory_order_relaxed);
+    try
+    {
+        TVPConsoleLog("[emote-snapshot-probe] result=%u canEnable=%u already=%u noStorage=%u format=%u shared=%u loaded=%u cpuWrite=%u cpuRead=%u gpuView=%u gpuWrite=%u direct=%u allocation=%u noImage=%u exception=%u",
+            result, counts[0].load(), counts[1].load(), counts[2].load(), counts[3].load(),
+            counts[4].load(), counts[5].load(), counts[6].load(), counts[7].load(),
+            counts[8].load(), counts[9].load(), counts[10].load(), counts[11].load(),
+            counts[noImage].load(), counts[exception].load());
+    }
+    catch (...) {} // Diagnostic logging must not break layer creation.
+}
+static void EmoteBenchFlush(EmoteMotionBench*& bench, const void* player)
+{
+    if (!bench) return;
+    for (int i = 0; i < EmoteMotionBench::BinCount; ++i)
+    {
+        const auto& b = bench->bins[i];
+        if (!b.draws && !b.progress) continue;
+        TVPConsoleLog("[emote-bench] player=%p serial=%llu chara=%s motion=%s fixed=%d bin=%d progress=%u draws=%u rendered=%u first=%.3f last=%.3f drawMs=%.3f drawMaxMs=%.3f readMs=%.3f invalidRead=%u signature=%016llx",
+            player, static_cast<unsigned long long>(bench->serial), bench->chara.c_str(), bench->motion.c_str(), bench->fixed ? 1 : 0,
+            i, b.progress, b.draws, b.rendered, b.first, b.last, b.drawMs,
+            b.drawMaxMs, b.readMs, b.invalidRead,
+            static_cast<unsigned long long>(b.signature));
+    }
+    TVPConsoleLog("[emote-bench-end] player=%p serial=%llu completed=%d overflow=%u",
+                  player, static_cast<unsigned long long>(bench->serial), bench->completed ? 1 : 0, bench->overflow);
+    delete bench;
+    bench = nullptr;
+}
+struct EmoteBenchDraw
+{
+    EmoteMotionBench*& owner;
+    EmoteMotionBench* bench;
+    std::uint64_t serial = 0, epoch = 0;
+    double clock, readStart;
+    const tjs_int& width;
+    const tjs_int& height;
+    Uint64 start = 0;
+    bool rendered = false, entered = false;
+    static thread_local unsigned depth;
+    static thread_local std::uint64_t resetEpoch;
+    EmoteBenchDraw(EmoteMotionBench*& b, double c, const tjs_int& w, const tjs_int& h)
+        : owner(b), bench(b), clock(c), readStart(0), width(w), height(h)
+    {
+        // With no diagnostic marker, avoid even the thread-local nesting check
+        // and the performance counters on the normal draw path.
+        if (!g_emoteBenchEnabled.load(std::memory_order_relaxed)) return;
+        if (!bench && !depth) return;
+        entered = true;
+        if (depth++) ++resetEpoch;
+        epoch = resetEpoch;
+        if (bench)
+        {
+            serial = bench->serial;
+            readStart = krkrsdl2_prof_emote_pixel_read_peek();
+            start = SDL_GetPerformanceCounter();
+        }
+    }
+    ~EmoteBenchDraw()
+    {
+        if (!entered) return;
+        --depth;
+        if (!bench || owner != bench || owner->serial != serial) return;
+        const double elapsed = double(SDL_GetPerformanceCounter() - start) * 1000.0 /
+            double(SDL_GetPerformanceFrequency());
+        // A nested draw can reset the shared accumulator. Mark such samples as
+        // invalid rather than silently reporting a negative or partial value.
+        const double read = epoch == resetEpoch ?
+            krkrsdl2_prof_emote_pixel_read_peek() - readStart : -1.0;
+        bench->drawAt(clock, width, height, rendered, elapsed, read);
+    }
+};
+thread_local unsigned EmoteBenchDraw::depth = 0;
+thread_local std::uint64_t EmoteBenchDraw::resetEpoch = 0;
+#endif
 
 // KRKR-ns (2026-11-04): reuse E-mote render targets instead of churning malloc.//
 // A 1920x1440 E-mote target is an 11 MB allocation and this game creates and
@@ -261,13 +375,20 @@ static bool CopyRenderTargetToLayer(krkrsdl3::iTVPRenderBackend* renderer,
         return false;
     }
 
-    // Capture the destination generation before the transient writer advances
-    // it or detaches a shared bitmap. The GL target owns the matching record.
-#if defined(__SWITCH__) && defined(KRKRNS_EMOTE_RESIDENT_READBACK)
+#ifdef __SWITCH__
+    // Capture the generation before the transient writer advances it or
+    // detaches shared storage. Both caches check the resulting identity.
+#ifdef KRKRNS_EMOTE_RESIDENT_READBACK
     auto* damageBackend = dynamic_cast<krkrsdl3::EmoteGLRenderBackend*>(renderer);
-    auto* layerBitmap = damageBackend ? layer->GetMainImage() : nullptr;
-    const auto beforeView = layerBitmap ? layerBitmap->GetBitmap()->GetGPUView()
-                                        : krkrns::BitmapView{};
+    const bool trackDamage = damageBackend != nullptr;
+#else
+    constexpr bool trackDamage = false;
+#endif
+    auto* layerBitmap = layer->GetMainImage();
+    const bool recordUploadBounds = dirtyRect && EmoteBoundedUploadEnabled();
+    const bool trackLayer = layerBitmap && (trackDamage || recordUploadBounds);
+    const auto beforeView = trackLayer ? layerBitmap->GetBitmap()->GetGPUView()
+                                       : krkrns::BitmapView{};
 #endif
 #if defined(__SWITCH__)
     // Direct composition: the E-mote target texture lives in the renderer's
@@ -497,14 +618,23 @@ static bool CopyRenderTargetToLayer(krkrsdl3::iTVPRenderBackend* renderer,
         krkrsdl2_prof_emote_convert(
             (double)(SDL_GetPerformanceCounter() - cvtStart) * 1000.0 /
             (double)SDL_GetPerformanceFrequency());
-#if defined(__SWITCH__) && defined(KRKRNS_EMOTE_RESIDENT_READBACK)
-        if (damageBackend && layerBitmap)
+#ifdef __SWITCH__
+        if (trackLayer)
         {
             const auto afterView = layerBitmap->GetBitmap()->GetGPUView();
-            auto identity = EmoteLayerIdentityForView(afterView, copyWidth, copyHeight);
-            if (afterView.row0 != destination || afterView.pitch != destinationPitch)
-                identity = {};
-            damageBackend->CommitLayerDamage(target, identity);
+            const bool matchesWriter = afterView.row0 == destination && afterView.pitch == destinationPitch;
+            if (recordUploadBounds && matchesWriter)
+            {
+                const SDL_Rect changed{dirtyRect->left, dirtyRect->top,
+                                       dirtyRect->get_width(), dirtyRect->get_height()};
+                krkrns::GetBitmapCompositor().RecordCPUWriteBounds(beforeView, afterView, changed);
+            }
+#ifdef KRKRNS_EMOTE_RESIDENT_READBACK
+            if (damageBackend)
+                damageBackend->CommitLayerDamage(target, matchesWriter
+                    ? EmoteLayerIdentityForView(afterView, copyWidth, copyHeight)
+                    : krkrsdl3::EmoteLayerIdentity{});
+#endif
         }
 #endif
     }
@@ -796,20 +926,19 @@ tTJSVariant ResourceManager::load(tTJSString path)
         return parked->root();
     }
 
-    emotefile* file = new emotefile();
+    auto file = std::make_unique<emotefile>();
     file->setSeed(_decryptkey);
     file->setFun(_decryptClo);
     const bool loaded = file->load(trimPath);
     TVPConsoleLog("ResourceManager.load parsed=%d: %s", loaded ? 1 : 0, placed8.c_str());
     if (!loaded)
-    {
-        delete file;
         return tTJSVariant();
-    }
 
     // motionKey是唯一可区分的表示符，我们用其作为标志
-    cacheData.insert(std::pair<ttstr, emotefile*>(placedPath, file));
-    return file->root();
+    auto* loadedFile = file.get();
+    if (cacheData.emplace(placedPath, loadedFile).second)
+        file.release();
+    return loadedFile->root();
 }
 void ResourceManager::unload(tTJSString path)
 {
@@ -890,6 +1019,10 @@ SeparateLayerAdaptor::SeparateLayerAdaptor(iTJSDispatch2* targetLayer)
     // 设置参数
     _this->SetSize(ths->GetWidth(), ths->GetHeight());
     _this->SetImageSize(ths->GetWidth(), ths->GetHeight());
+#if defined(__SWITCH__)
+    static const bool snapshotProbe = EmoteBenchMarker("sdmc:/switch/KRKR-ns/emote-snapshot-probe.txt");
+    if (snapshotProbe) EmoteProbeExternalSnapshots(_this);
+#endif
     _this->SetVisible(true);
     _this->SetType(ltAlpha);
     _this->SetHitType(htProvince);
@@ -1320,10 +1453,15 @@ tjs_uint32 TmpMotionObj::ClassID = (tjs_uint32)-1;
 #define getprop(d, p) getprop_t(d, p, )
 EmotePlayer::~EmotePlayer()
 {
+#if defined(__SWITCH__)
+    EmoteBenchFlush(motionBench, this);
+#endif
     ReleaseDrawTargets();
 }
 void EmotePlayer::ReleaseDrawTargets()
 {
+    halfRateState.Invalidate();
+    drawSkipHasSignature = false;
     // 渲染目标由 core/render 的 2D 渲染器统一管理
     krkrsdl3::iTVPRenderBackend* renderer = (_target || _maskTarget)
         ? krkrsdl3::TVPGetRenderBackend() : nullptr;
@@ -1406,6 +1544,19 @@ void EmotePlayer::play(tTJSString name, int flag)
 {
     const std::string requestedMotion8 = EmoteToUtf8(name);
     const std::string requestedChara8 = EmoteToUtf8(_chara);
+#if defined(__SWITCH__)
+    EmoteBenchFlush(motionBench, this);
+    static const bool benchEnabled = EmoteBenchMarker("sdmc:/switch/KRKR-ns/emote-motion-bench.txt");
+    static const bool benchFixed = benchEnabled && EmoteBenchMarker("sdmc:/switch/KRKR-ns/emote-motion-bench-fixed.txt");
+    g_emoteBenchEnabled.store(benchEnabled, std::memory_order_relaxed);
+    if (benchEnabled)
+    {
+        static std::atomic<std::uint64_t> nextBenchSerial{0};
+        try { motionBench = new EmoteMotionBench(requestedChara8, requestedMotion8, benchFixed,
+                                                nextBenchSerial.fetch_add(1, std::memory_order_relaxed) + 1); }
+        catch (const std::bad_alloc&) { TVPConsoleLog("[emote-bench] allocation failed"); }
+    }
+#endif
     TVPConsoleLog("EmotePlayer.play chara=%s motion=%s flag=%d cached=%u mode=%s",
                   requestedChara8.c_str(), requestedMotion8.c_str(), flag,
                   (unsigned)_resourceManager->cacheData.size(), isMotion ? "motion" : "key");
@@ -1548,6 +1699,8 @@ void EmotePlayer::clear(iTJSDispatch2* layer, tjs_uint32 neutralColor)
         renderer->SetTarget(target);
         renderer->ClearTarget(true);
         renderer->UnlockTarget(target);
+        halfRateState.Invalidate();
+        drawSkipHasSignature = false;
     }
 }
 void EmotePlayer::progress(tjs_real mstime)
@@ -1560,6 +1713,9 @@ void EmotePlayer::progress(tjs_real mstime)
     if (emtEngine._mainfile != nullptr && emtEngine._mainmotion != nullptr && clockPassed > -1.0 &&
         _limitArea.width != _limitArea.originX && _limitArea.height != _limitArea.originY)
     {
+#if defined(__SWITCH__)
+        const bool benchAdvanced = _playing;
+#endif
         if (_playing)
         {
             const tjs_real divisor = speedRatio > 0.0 ? speedRatio : 20.0;
@@ -1572,7 +1728,11 @@ void EmotePlayer::progress(tjs_real mstime)
                 ++progressLogCount;
             }
 #endif
+#if defined(__SWITCH__)
+            clockPassed += motionBench && motionBench->fixed ? 1.0 : mstime / divisor;
+#else
             clockPassed += mstime / divisor;
+#endif
         }
         std::vector<emoteRender> empty;
         empty.push_back(_renderMethod);
@@ -1613,10 +1773,16 @@ void EmotePlayer::progress(tjs_real mstime)
             // 使用emoteengine::progress构建独立ref树
             emtEngine.progress(clockPassed, empty, _limitArea);
         }
+#if defined(__SWITCH__)
+        if (motionBench && benchAdvanced) motionBench->progressAt(clockPassed);
+#endif
         if (_allplaying && HasCompletedFinitePlayback(_playing, _finitePlaybackGraph,
                 !emtEngine._mainfile->_metadata->_varList.empty(),
                 !emtEngine.currTimeline.empty()))
         {
+#if defined(__SWITCH__)
+            if (motionBench) motionBench->completed = true;
+#endif
             _allplaying = false;
             TVPConsoleLog("EmotePlayer completed motion=%s frame=%.3f",
                           EmoteToUtf8(_motion).c_str(), (double)clockPassed);
@@ -1667,8 +1833,8 @@ namespace
         return enabled;
     }
 
-    // Exponentially weighted glReadPixels cost of the E-mote target, sampled
-    // from the last LockTarget.  This is the signal the half-rate path really
+    // Exponentially weighted glReadPixels cost, sampled since the previous draw.
+    // This is the signal the half-rate path really
     // cares about: a wall clock around draw() also counts layer notify and
     // sibling draws, which made light scenes look heavy and wrongly halved the
     // animation.  A single expensive frame (page change, target recreation)
@@ -1677,8 +1843,11 @@ namespace
     double g_emoteReadbackEmaMs = 0.0;
     void EmoteSampleReadbackCost()
     {
-        const double sample = krkrsdl2_prof_emote_lock_last();
+        const double sample = krkrsdl2_prof_emote_pixel_read_take();
         g_emoteReadbackEmaMs = g_emoteReadbackEmaMs * 0.9 + sample * 0.1;
+        static unsigned loggedReadback = 0;
+        if ((++loggedReadback % 120) == 0)
+            TVPConsoleLog("[emote] pixel-read ema=%.2fms last=%.2fms", g_emoteReadbackEmaMs, sample);
     }
     bool EmoteHalfRateAutoEnabled()
     {
@@ -1686,11 +1855,8 @@ namespace
         static bool enabled = false;
         if ((frames++ % 30) == 0)
         {
-            // Opt-in: krkrsdl2_prof_emote_lock_last() also spans the whole
-            // LockTarget, so scene changes and target recreation push it far
-            // above the raster cost the profile averages (measured 62 ms while
-            // the profile showed 1.3-4.4 ms).  Until the sample is per-call
-            // raster only, automatic half rate stays behind a marker.
+            // Opt-in: even the direct readback signal needs more validation
+            // across scenes and devices before changing animation cadence.
             FILE* marker = std::fopen("sdmc:/switch/KRKR-ns/emote-halfrate-auto.txt", "rb");
             enabled = marker != nullptr;
             if (marker != nullptr)
@@ -1829,24 +1995,8 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         return false;
     }();
     if (emoteFrozen) return;
-    // Half-rate raster: the readback of a moving E-mote model costs 3-5 ms per
-    // frame on this device, so rasterise on alternate frames and let the layer
-    // show the previous image for one frame.  progress() runs on every frame
-    // regardless, so the animation itself is not slowed down.  Engages by
-    // marker (A/B) or automatically once a frame proved too heavy (>12 ms).
-    if (EmoteFrameShouldHalfRate())
-    {
-        static unsigned halfRateFrame = 0;
-        if (((++halfRateFrame) & 1u) == 0)
-        {
-            static unsigned skipped = 0;
-            if (skipped <= 1 || (++skipped % 120) == 0)
-                TVPConsoleLog("[emote] half-rate raster active (skipped=%u readback=%.1fms)",
-                    skipped, g_emoteReadbackEmaMs);
-            return;
-        }
-    }
     EmoteSampleReadbackCost(); // previous frame's readback feeds the half-rate gate
+    EmoteBenchDraw benchDraw(motionBench, clockPassed, _width, _height);
 #endif
     krkrsdl2_prof_emote_draw_call(); // KRKR-ns: draw call rate
     // Upstream draws unconditionally; only progress() stops advancing when
@@ -1914,7 +2064,12 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         }
         else
         {
-            ResetDrawArea(ths->GetWidth(), ths->GetHeight());
+            // The pool can hand back the same pointer after a target is rebuilt,
+            // so pointer equality alone cannot prove that its pixels survived.
+            const bool ownedTargetRecreated = !_target || !_maskTarget ||
+                _targetWidth < ths->GetWidth() || _targetHeight < ths->GetHeight();
+            ResetDrawArea(ths->GetWidth(), ths->GetHeight(), withoutAdaptor);
+            bool targetRecreated = ownedTargetRecreated;
             if (withoutAdaptor)
             {
                 target = _target;
@@ -1922,12 +2077,26 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
             }
             else
             {
+                targetRecreated = !self->target || !self->maskTarget ||
+                    self->_targetWidth < ths->GetWidth() ||
+                    self->_targetHeight < ths->GetHeight();
                 self->checkDrawArea(ths->GetWidth(), ths->GetHeight());
                 target = self->target;
                 maskTarget = self->maskTarget;
             }
             if (!target || !maskTarget)
                 return;
+#if defined(__SWITCH__)
+            // Each player alternates independently. Never skip a new target:
+            // its contents may be blank or belong to another pooled user.
+            if (halfRateState.ShouldSkip(EmoteFrameShouldHalfRate(), target, maskTarget,
+                                         ths->GetWidth(), ths->GetHeight(), targetRecreated))
+                return;
+#else
+            (void)targetRecreated;
+#endif
+            if (targetRecreated)
+                drawSkipHasSignature = false;
             if (ShouldSkipRedundantDraw(target, maskTarget, ths->GetWidth(), ths->GetHeight()))
                 return;
             // 启用
@@ -1938,6 +2107,9 @@ void EmotePlayer::draw(iTJSDispatch2* objthis)
         // 使用emoteengine::draw进行绘制(使用progress阶段缓存的独立ref树)
         try
         {
+#if defined(__SWITCH__)
+            benchDraw.rendered = true;
+#endif
             emtEngine.draw(renderer, target, _limitArea, maskTarget);
             if (!withD3DAdaptor)
             {
@@ -2136,6 +2308,9 @@ void EmotePlayer::pass()
 }
 void EmotePlayer::stop()
 {
+#if defined(__SWITCH__)
+    EmoteBenchFlush(motionBench, this);
+#endif
     _isStop = true;
     _playing = false;
     _allplaying = false;
@@ -2434,9 +2609,13 @@ void EmotePlayer::updateTransMat()
     _renderMethod.currZx = currZx;
     _renderMethod.currZy = currZy;
 }
-void EmotePlayer::ResetDrawArea(tjs_int width, tjs_int height)
+void EmotePlayer::ResetDrawArea(tjs_int width, tjs_int height, bool needOwnedTarget)
 {
-    if (_width == width && _height == height && _target != nullptr && _maskTarget != nullptr)
+    if (width > 0 && height > 0 && _width == width && _height == height &&
+        _limitArea.originX == 0 && _limitArea.originY == 0 &&
+        _limitArea.width == width && _limitArea.height == height &&
+        (!needOwnedTarget || (_target && _maskTarget &&
+                              _targetWidth >= width && _targetHeight >= height)))
         return;
     // limit
     _limitArea.originX = 0;
@@ -2453,6 +2632,12 @@ void EmotePlayer::ResetDrawArea(tjs_int width, tjs_int height)
         _limitArea.zMax = 30.0f;
     // transForm
     updateTransMat();
+    // A SeparateLayerAdaptor owns its own target pair.  The player still needs
+    // the logical area and transform above, but allocating another unused pair
+    // here doubles the stage-sized render targets.  Keep any existing owned
+    // targets alive so a previously associated layer can still refer to them.
+    if (!needOwnedTarget)
+        return;
     // KRKR-ns (2026-11-04): only (re)allocate when the current targets cannot
     // serve the new area.  Destroying and recreating two 11 MB surfaces on any
     // size wobble was the main source of heap fragmentation.

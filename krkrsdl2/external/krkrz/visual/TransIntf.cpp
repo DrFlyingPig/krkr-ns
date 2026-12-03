@@ -481,7 +481,7 @@ static tTVPAtExit
 //---------------------------------------------------------------------------
 //extern DWORD acctime;
 
-class tTVPCrossFadeTransHandler : public iTVPDivisibleTransHandler
+class tTVPCrossFadeTransHandler : public tTVPRepeatableDivisibleTransHandler
 {
 	tjs_int RefCount;
 protected:
@@ -899,7 +899,7 @@ public:
 		if(TJS_FAILED(er)) TVPThrowExceptionMessage(TVPSpecifyOption, TJS_W("rule"));
 
 		iTVPScanLineProvider *scpro;
-		er = imagepro->LoadImage(rulename, 8, 0x02ffffff,
+		er = imagepro->LoadImage(rulename, 8, TVPTransitionRuleColorKey,
 			src1w, src1h, &scpro);
 		if(TJS_FAILED(er))
 			TVPThrowExceptionMessage(TVPCannotLoadRuleGraphic, rulename);

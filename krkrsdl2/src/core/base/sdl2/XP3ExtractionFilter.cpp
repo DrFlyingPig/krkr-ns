@@ -14,8 +14,13 @@
 // decoder-engine plumbing, content-filter callback and six-argument
 // extraction callback).  Platform-specific loading remains in launchXP3.
 
+#include <algorithm>
+#include <charconv>
+#include <cctype>
+#include <limits>
 #include <mutex>
 #include <map>
+#include <string_view>
 #include <thread>
 
 #include "tjsCommHead.h"
@@ -429,6 +434,127 @@ static void NativeXorDecrypt(unsigned char *buf, unsigned len, tjs_uint64 hash, 
 	k = (k ^ (k >> 8) ^ (k >> 16) ^ (k >> 24)) & 0xFFFFFFFFu;
 	const unsigned char key = NativeXorKeyByte(k);
 	for (unsigned i = 0; i < len; ++i) buf[i] ^= key;
+}
+
+static bool Consume(std::string_view &text, std::string_view prefix)
+{
+	if (text.substr(0, prefix.size()) != prefix) return false;
+	text.remove_prefix(prefix.size());
+	return true;
+}
+
+static std::string CompactFilterScript(std::string_view text)
+{
+	Consume(text, "\xef\xbb\xbf");
+	std::string result;
+	bool separator = false;
+	const auto word = [](unsigned char ch) { return std::isalnum(ch) || ch == '_'; };
+	const auto merges = [&word](char left, char right) {
+		return (word(left) && word(right)) ||
+			(right == '=' && std::string_view("+-^<>!=").find(left) != std::string_view::npos) ||
+			(left == right && std::string_view("+-&|<>").find(left) != std::string_view::npos);
+	};
+	while (!text.empty()) {
+		if (std::isspace(static_cast<unsigned char>(text.front()))) {
+			separator = true;
+		} else if (Consume(text, "//")) {
+			const auto end = text.find('\n');
+			if (end == std::string_view::npos) break;
+			text.remove_prefix(end);
+			continue;
+		} else if (Consume(text, "/*")) {
+			const auto end = text.find("*/");
+			if (end == std::string_view::npos) return {};
+			text.remove_prefix(end + 2);
+			separator = true;
+			continue;
+		} else {
+			if (separator && !result.empty() && merges(result.back(), text.front()))
+				result += ' ';
+			result += text.front();
+			separator = false;
+		}
+		text.remove_prefix(1);
+	}
+	return result;
+}
+
+static bool ReadDecimal(std::string_view &text, tjs_uint32 &value)
+{
+	if (text.empty()) return false;
+	const auto conversion = std::from_chars(text.data(), text.data() + text.size(), value);
+	if (conversion.ec != std::errc{} ||
+		(text.front() == '0' && conversion.ptr - text.data() > 1))
+		return false;
+	text.remove_prefix(conversion.ptr - text.data());
+	return true;
+}
+
+struct XP3FilterRange
+{
+	tjs_uint64 End;
+	tjs_uint32 Coefficient;
+	bool Add;
+};
+
+static tTVPKnownXP3Filter ParseRangeFilter(std::string_view text)
+{
+	if (!Consume(text, "Storages.setXP3ArchiveExtractionFilter(function(hash,off,buf,len){var "))
+		return {};
+	std::vector<XP3FilterRange> ranges;
+	while (Consume(text, "l=")) {
+		tjs_uint32 end = 0, coefficient = 0;
+		if (!ReadDecimal(text, end) || end <= (ranges.empty() ? 0 : ranges.back().End) ||
+			!Consume(text, "-off;if(l>0){if(l>len)l=len;"))
+			return {};
+		const bool add = Consume(text, "var k=(");
+		if ((!add && !Consume(text, "buf.xor(0,l,")) || !ReadDecimal(text, coefficient) ||
+			!Consume(text, add ? "*hash)&0xFF;for(var i=0;i<l;++i)buf[i]+=k;" : "*hash);") ||
+			!Consume(text, "len-=l;buf.ptr+=l;off+=l;}"))
+			return {};
+		ranges.push_back({end, coefficient, add});
+	}
+	tjs_uint32 tail = 0;
+	if (ranges.empty() || !Consume(text, "var k=(") || !ReadDecimal(text, tail) ||
+		text != "*hash)&0xFF;for(var i=0;i<len;++i)buf[i]+=k;});")
+		return {};
+	ranges.push_back({std::numeric_limits<tjs_uint64>::max(), tail, true});
+	return [ranges = std::move(ranges)](tTVPXP3ExtractionFilterInfo &info) {
+		auto *buffer = static_cast<unsigned char *>(info.Buffer);
+		auto offset = info.Offset;
+		auto left = info.BufferSize;
+		for (const auto &range : ranges) {
+			if (offset >= range.End) continue;
+			const auto bytes = static_cast<tjs_uint>(std::min<tjs_uint64>(left, range.End - offset));
+			const auto key = static_cast<unsigned char>(range.Coefficient * info.FileHash);
+			if (range.Add) {
+				for (tjs_uint i = 0; i < bytes; ++i) buffer[i] += key;
+			} else {
+				for (tjs_uint i = 0; i < bytes; ++i) buffer[i] ^= key;
+			}
+			buffer += bytes;
+			offset += bytes;
+			left -= bytes;
+			if (!left) break;
+		}
+	};
+}
+
+tTVPKnownXP3Filter TVPGetKnownXP3Filter(const std::string &script)
+{
+	// Only recognized stateless operations are used in the artwork picker.
+	// Neither of these readers evaluates the script or installs game callbacks.
+	const auto compact = CompactFilterScript(script);
+	constexpr auto known = "Storages.setXP3ArchiveExtractionFilter(function(h,o,b,l){"
+		"var k=h^0xABCD9876;if(!o&&l)b[0]^=(k&0xFF)?k:0x76;"
+		"k=k^(k>>8)^(k>>16)^(k>>24);b.xor(0,l,(k&0xFF)?k:0xA5);});";
+	if (compact == known) {
+		return [](tTVPXP3ExtractionFilterInfo &info) {
+			NativeXorDecrypt(static_cast<unsigned char *>(info.Buffer),
+				info.BufferSize, info.FileHash, info.Offset);
+		};
+	}
+	return ParseRangeFilter(compact);
 }
 
 static void TVP_tTVPXP3ArchiveExtractionFilter_CONVENTION

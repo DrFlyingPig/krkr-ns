@@ -105,6 +105,11 @@ class tFreeTypeFace
 
 	tjs_uint32 Options; //!< フラグ
 	tjs_int Height;		//!< フォントサイズ(高さ) in pixel
+	bool HeightApplied = false;
+	bool MetricsWithAlternateOptions = false;
+	static constexpr tjs_uint32 GlyphLoadOptions =
+		TVP_FACE_OPTIONS_NO_ANTIALIASING | TVP_FACE_OPTIONS_NO_HINTING |
+		TVP_FACE_OPTIONS_FORCE_AUTO_HINTING;
 
 	std::vector<std::unique_ptr<FaceSet> >	Faces;
 
@@ -143,6 +148,8 @@ private:
 public:
 	tFreeTypeFace(const std::vector<tjs_string> &fontname, tjs_uint32 options);
 	~tFreeTypeFace();
+	bool MatchesFontRequest(const std::vector<tjs_string> &names, tjs_uint32 options) const;
+	void PrepareForReuse();
 
 	//tjs_uint GetGlyphCount();
 	//tjs_char GetCharcodeFromGlyphIndex(tjs_uint index);
@@ -156,6 +163,7 @@ public:
 
 	void SetOption( tjs_uint32 opt ) {
 		Options |= opt;
+		if (opt & GlyphLoadOptions) MetricsWithAlternateOptions = true;
 	}
 	void ClearOption( tjs_uint32 opt ) {
 		Options &= ~opt;
@@ -184,6 +192,7 @@ private:
 	tjs_int GetGlyphMetricsFromCharcode(tjs_char code, tGlyphMetrics & metrics);
 	tjs_int LoadGlyphSlotFromCharcode(tjs_char code);
 	void EnsureGlyphMetricsCache(tjs_char code);
+	void ClearGlyphMetrics();
 };
 //---------------------------------------------------------------------------
 

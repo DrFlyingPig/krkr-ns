@@ -7,6 +7,7 @@
 #include <mutex>
 #include <vector>
 #include "LoadedBitmapSource.h"
+#include "ExternalBitmapAuthority.h"
 
 namespace krkrns
 {
@@ -30,6 +31,9 @@ struct BitmapView
     // draws of such a source have to flip vertically.
     unsigned gpuTexture = 0;
     bool gpuTextureFlipped = false;
+    // Optional source-only immutable CPU snapshot or owned external frame.
+    // Empty for ordinary bitmaps, which retain their existing behavior.
+    std::shared_ptr<const ExternalBitmapView> externalView;
 };
 
 enum class BitmapBlend { Copy, Alpha, AddAlpha };
@@ -95,6 +99,10 @@ public:
     void DiscardRenderer() noexcept;
     SDL_Renderer* Renderer() const noexcept;
     std::uint64_t LogicalTextureBytes() const noexcept;
+    // Update an already initialized opaque display target from its CPU
+    // surface. Returns the transferred bytes, or zero for a full upload.
+    std::uint64_t UploadDisplayPatch(SDL_Texture* target, const SDL_Surface& surface,
+                                     const SDL_Rect& changed);
     // Best-effort read-only RGBA preparation on the OpenGL renderer owner.
     // Volatile CPU buffers are skipped. This never registers GPU-write
     // authority, writes engine pixels, or reads GPU pixels back to the CPU.
@@ -134,6 +142,10 @@ public:
     // the engine must SyncCPU, increment its version, then call CPUWritten.
     bool SyncCPU(const BitmapView& bitmap);
     void CPUWritten(const BitmapView& bitmap) noexcept;
+    // A bounded CPU writer can certify one consecutive generation for an
+    // existing source texture. An empty rectangle certifies unchanged pixels.
+    void RecordCPUWriteBounds(const BitmapView& before, const BitmapView& after,
+                             const SDL_Rect& changed) noexcept;
     void Forget(const void* storage, std::uint64_t serial) noexcept;
     // Immutable snapshots trigger COW. A live canvas is for same-thread window
     // presentation and follows later writes to that texture without COW.

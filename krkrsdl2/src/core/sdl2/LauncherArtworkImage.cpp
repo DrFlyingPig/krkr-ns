@@ -8,6 +8,7 @@
 #include "LauncherArtworkTLG.h"
 #include "CharacterSet.h"
 #include "GraphicsLoaderIntf.h"
+#include "KrkrNSPaths.h"
 #include "LayerBitmapIntf.h"
 #include "StorageIntf.h"
 #include "XP3Archive.h"
@@ -64,8 +65,63 @@ tTVPGraphicLoadingHandler DecoderFor(const tjs_uint8 *header, tjs_uint count)
     if (count >= 12 && !std::memcmp(header, "RIFF", 4) &&
         !std::memcmp(header + 8, "WEBP", 4)) return TVPLoadWEBP;
 #endif
-    // No scripts, plugins or game-specific decryption are installed here.
-    throw eTJSError(TJS_W("Artwork format is unreadable or needs a game decoder"));
+    return nullptr;
+}
+
+// The filter belongs to one artwork stream. Game startup still owns the
+// global hooks, and the normal image decoders see an ordinary seekable stream.
+class FilteredArtworkStream final : public tTJSBinaryStream {
+    std::unique_ptr<tTJSBinaryStream> source;
+    const tTVPKnownXP3Filter filter;
+    const tjs_uint32 fileHash;
+    const ttstr member;
+
+public:
+    FilteredArtworkStream(std::unique_ptr<tTJSBinaryStream> input,
+                          tTVPKnownXP3Filter reader, tjs_uint32 hash,
+                          const ttstr &name)
+        : source(std::move(input)), filter(std::move(reader)), fileHash(hash), member(name) {}
+
+    tjs_uint64 TJS_INTF_METHOD Seek(tjs_int64 offset, tjs_int whence) override
+    {
+        return source->Seek(offset, whence);
+    }
+    tjs_uint TJS_INTF_METHOD Read(void *buffer, tjs_uint bytes) override
+    {
+        const auto offset = source->GetPosition();
+        const auto count = source->Read(buffer, bytes);
+        if (count) {
+            tTVPXP3ExtractionFilterInfo info(offset, buffer, count, fileHash, member);
+            filter(info);
+        }
+        return count;
+    }
+    tjs_uint TJS_INTF_METHOD Write(const void *, tjs_uint) override { return 0; }
+    tjs_uint64 TJS_INTF_METHOD GetSize() override { return source->GetSize(); }
+};
+
+tTVPGraphicLoadingHandler TryFilteredArtwork(const ttstr &folder, const ttstr &member,
+                                             std::unique_ptr<tTJSBinaryStream> &input)
+{
+    const auto *entry = dynamic_cast<tTVPXP3ArchiveStream *>(input.get());
+    if (!entry) return nullptr;
+    const ttstr filterPath = ttstr(KRKRNS_BASE_U TJS_W("/Game/")) + folder + TJS_W("/xp3filter.tjs");
+    if (!TVPIsExistentStorageNoSearch(filterPath)) return nullptr;
+    const std::unique_ptr<tTJSBinaryStream> file(TVPCreateStream(filterPath, TJS_BS_READ));
+    if (file->GetSize() > 4096)
+        throw eTJSError(TJS_W("Unsupported XP3 artwork filter"));
+    std::string script(static_cast<size_t>(file->GetSize()), '\0');
+    file->ReadBuffer(script.data(), static_cast<tjs_uint>(script.size()));
+    auto filter = TVPGetKnownXP3Filter(script);
+    if (!filter) throw eTJSError(TJS_W("Unsupported XP3 artwork filter"));
+
+    const auto hash = entry->GetFileHash();
+    auto filtered = std::make_unique<FilteredArtworkStream>(std::move(input), std::move(filter), hash, member);
+    tjs_uint8 header[16] = {};
+    const auto count = filtered->Read(header, sizeof header);
+    filtered->SetPosition(0);
+    input = std::move(filtered);
+    return DecoderFor(header, count);
 }
 
 // The shared JPEG handler does not check header/decode failures and allocates
@@ -148,9 +204,10 @@ ttstr MakeGameArtworkThumbnail(const ttstr &folder, const ttstr &source,
     if (!ValidateArtworkSource(folder, source))
         throw eTJSError(TJS_W("Artwork source must belong to the selected game or Artwork directory"));
 
+    const bool isPreview = role == TJS_W("preview");
     int width = 0, height = 0, radius = 0;
     if (role == TJS_W("grid")) { width = 240; height = 135; radius = 12; }
-    else if (role == TJS_W("preview")) { width = 860; height = 358; radius = 29; }
+    else if (isPreview) { width = 960; height = 540; }
     else if (role == TJS_W("avatar")) { width = 96; height = 96; radius = 14; }
     else throw eTJSError(TJS_W("Unknown artwork role"));
 
@@ -169,7 +226,10 @@ ttstr MakeGameArtworkThumbnail(const ttstr &folder, const ttstr &source,
     const auto count = input->Read(header, sizeof header);
     input->SetPosition(0);
     DecodeContext context;
-    const auto decoder = DecoderFor(header, count);
+    auto decoder = DecoderFor(header, count);
+    if (!decoder && delimiter != tjs_string::npos)
+        decoder = TryFilteredArtwork(folder, ttstr(source.AsStdString().substr(delimiter + 1)), input);
+    if (!decoder) throw eTJSError(TJS_W("Unrecognized artwork image format"));
     if (decoder == TVPLoadBMP) PreflightArtworkBMP(*input);
     if (decoder == TVPLoadTLG) PreflightArtworkTLG(*input);
     if (decoder == TVPLoadJPEG) DecodeArtworkJPEG(*input, context);
@@ -179,14 +239,21 @@ ttstr MakeGameArtworkThumbnail(const ttstr &folder, const ttstr &source,
         throw eTJSError(TJS_W("Artwork image has no pixels"));
     input.reset();
 
-    // Preserve aspect ratio and crop about the centre, rather than distort
-    // the original image to fit either a wide banner or a square avatar.
     const int sourceWidth = context.bitmap->GetWidth();
     const int sourceHeight = context.bitmap->GetHeight();
-    const double scale = std::max(static_cast<double>(width) / sourceWidth,
-                                  static_cast<double>(height) / sourceHeight);
-    const int cropWidth = std::max(1, std::min(sourceWidth, static_cast<int>(std::round(width / scale))));
-    const int cropHeight = std::max(1, std::min(sourceHeight, static_cast<int>(std::round(height / scale))));
+    const double scaleX = static_cast<double>(width) / sourceWidth;
+    const double scaleY = static_cast<double>(height) / sourceHeight;
+    int cropWidth = sourceWidth, cropHeight = sourceHeight;
+    if (isPreview) {
+        // Preserve the composition in the cache so the UI can fit it at any size.
+        const double scale = std::min({1.0, scaleX, scaleY});
+        width = std::max(1, static_cast<int>(std::round(sourceWidth * scale)));
+        height = std::max(1, static_cast<int>(std::round(sourceHeight * scale)));
+    } else {
+        const double scale = std::max(scaleX, scaleY);
+        cropWidth = std::max(1, std::min(sourceWidth, static_cast<int>(std::round(width / scale))));
+        cropHeight = std::max(1, std::min(sourceHeight, static_cast<int>(std::round(height / scale))));
+    }
     const int left = (sourceWidth - cropWidth) / 2;
     const int top = (sourceHeight - cropHeight) / 2;
     tTVPBaseBitmap thumbnail(width, height, 32);
@@ -204,6 +271,10 @@ ttstr MakeGameArtworkThumbnail(const ttstr &folder, const ttstr &source,
     const auto source8 = Utf8(source), role8 = Utf8(role);
     HashBytes(hash, source8.data(), source8.size());
     HashBytes(hash, role8.data(), role8.size());
+    if (isPreview) {
+        HashBytes(hash, &width, sizeof width);
+        HashBytes(hash, &height, sizeof height);
+    }
     for (int y = 0; y < height; ++y)
         HashBytes(hash, thumbnail.GetScanLine(y), static_cast<std::size_t>(width) * 4);
     char basename[80];

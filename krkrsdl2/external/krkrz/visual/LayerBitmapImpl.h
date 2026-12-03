@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <atomic>
 #include "LoadedBitmapSource.h"
+#include "ExternalBitmapAuthority.h"
 namespace krkrns { struct BitmapView; }
 #endif
 
@@ -64,12 +65,22 @@ private:
 	mutable std::uint64_t CPUVersion = 1;
 	mutable bool CPUBufferExposed = false;
 	mutable bool CPUReadBufferExposed = false;
+	// BitmapView contains a raw row0 that can outlive the caller. Until view
+	// borrowing is tracked, external ownership must not invalidate it.
+	mutable std::atomic<bool> GPUViewExposed{false};
 	mutable std::atomic<bool> GPUWriteTracked{false};
 	// Non-zero while an external GPU texture holds this bitmap's pixels.
 	mutable std::atomic<unsigned> GPUDirectTexture{0};
+	mutable krkrns::ExternalBitmapAuthority ExternalAuthority;
+	// Opt-in immutable source views. Initialization must happen before this
+	// bitmap is made available to other threads or any raw view has escaped.
+	std::shared_ptr<krkrns::ExternalBitmapRevision> ExternalViewRevision;
+	mutable std::shared_ptr<const krkrns::ExternalBitmapView> ExternalViewCache;
 	mutable krkrns::LoadedBitmapSource LoadedSource;
 	void ResetGPUStorageIdentity();
+	krkrns::ExternalBitmapAuthority::Destination ExternalDestination() const;
 	void SyncForCPURead() const;
+	void SyncForCPUReadAndExpose() const;
 	void BeforeCPUWrite(bool exposeBuffer = false) const;
 #endif
 
@@ -115,11 +126,28 @@ public:
 #ifdef __SWITCH__
 	krkrns::BitmapView GetGPUView() const;
 	bool PromoteLoadedSource();
+	// Call only while this bitmap is uniquely owned and has not been published
+	// to other threads. All opt-in views are immutable source snapshots.
+	enum class ExternalSnapshotResult {
+		Enabled, AlreadyEnabled, MissingStorage, UnsupportedFormat, SharedStorage,
+		LoadedSource, CPUWritePointer, CPUReadPointer, GPUView, GPUWrite,
+		LegacyDirect, AllocationFailed, Count
+	};
+	ExternalSnapshotResult TryEnableExternalSnapshotViews() noexcept;
+	// Try the transition and immediately undo it while still exclusively owned;
+	// no view or external frame may be published during this diagnostic call.
+	ExternalSnapshotResult ProbeExternalSnapshotViews() noexcept;
+	bool EnableExternalSnapshotViews() noexcept;
+	// Experimental integration seam. Until the compositor can retain external
+	// immutable frames itself, GetGPUView materializes them before use.
+	bool PublishExternalFrame(std::shared_ptr<krkrns::ExternalBitmapFrame> frame,
+	                          std::uint64_t generation) const noexcept;
 	// E-mote direct composition: while a GL texture is registered here, this
 	// bitmap's pixels live on the GPU (another context) and the compositor must
 	// sample that texture instead of uploading the untouched CPU mirror.
 	void SetGPUDirectTexture(unsigned texture) const
 	{
+		if (ExternalViewRevision && texture) return; // separate ownership protocols
 		GPUDirectTexture.store(texture, std::memory_order_release);
 	}
 	unsigned GetGPUDirectTexture() const

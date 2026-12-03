@@ -1,6 +1,7 @@
 
 #include "tjsCommHead.h"
 #include "KrkrNSLog.h"
+#include "KrkrNSPerf.h"
 
 #include "BitmapIntf.h"
 #include "GraphicsLoadThread.h"
@@ -57,7 +58,9 @@ tTVPImageLoadCommand::~tTVPImageLoadCommand() {
 static void TVPLoadGraphicAsync_SizeCallback(void *callbackdata, tjs_uint w, tjs_uint h)
 {
 	tTVPTmpBitmapImage* img = (tTVPTmpBitmapImage*)callbackdata;
-	const tjs_uint64 pitch = ((static_cast<tjs_uint64>(w) + 3) & ~tjs_uint64(3)) * 4;
+	const tjs_uint bpp = img->LoadMode == glmGrayscale ? 8 : 32;
+	const tjs_uint64 alignment = bpp == 8 ? 16 : 4;
+	const tjs_uint64 pitch = ((tjs_uint64(w) + alignment - 1) & ~(alignment - 1)) * (bpp / 8);
 	const tjs_uint64 size = pitch * h;
 	if (!w || !h || pitch > (std::numeric_limits<tjs_int>::max)() ||
 		size > (std::numeric_limits<tjs_uint>::max)())
@@ -69,7 +72,7 @@ static void TVPLoadGraphicAsync_SizeCallback(void *callbackdata, tjs_uint w, tjs
 	img->ReleaseTouchBytes();
 	img->h = h;
 	img->w = w;
-	BitmapInfomation info( w, h, 32 );
+	BitmapInfomation info(w, h, bpp);
 	// Like the reference bitmap, all decoded images use engine-owned pixels.
 	// The worker must not run the ordinary allocator's VM/cache/GPU compaction.
 	img->buf = (tjs_uint32*)tTVPBitmapBitsAlloc::AllocNoCompact(info.GetImageSize(), w, h);
@@ -97,6 +100,23 @@ static void* TVPLoadGraphicAsync_ScanLineCallback(void *callbackdata, tjs_int y)
 	return NULL; // -1 の時のフラッシュ処理は何もしない
 }
 //---------------------------------------------------------------------------
+#if defined(__SWITCH__) && defined(TVP_IMAGE_ENABLE_WEBP)
+bool TVPPrepareAsyncWebPOutput(void *callbackdata, tTVPGraphicSizeCallback sizecallback,
+	tTVPGraphicScanLineCallback scanlinecallback, tjs_uint width, tjs_uint height,
+	tjs_uint8 *&pixels, int &pitch)
+{
+	if (sizecallback != TVPLoadGraphicAsync_SizeCallback ||
+		scanlinecallback != TVPLoadGraphicAsync_ScanLineCallback)
+		return false;
+	TVPLoadGraphicAsync_SizeCallback(callbackdata, width, height);
+	const auto *image = static_cast<const tTVPTmpBitmapImage *>(callbackdata);
+	pixels = reinterpret_cast<tjs_uint8 *>(image->buf);
+	pitch = image->pitch;
+	return true;
+}
+#endif
+//---------------------------------------------------------------------------
+
 static void TVPLoadGraphicAsync_MetaInfoPushCallback(void *callbackdata, const ttstr & name, const ttstr & value)
 {
 	tTVPTmpBitmapImage * img = (tTVPTmpBitmapImage *)callbackdata;
@@ -307,7 +327,7 @@ void tTVPAsyncImageLoader::LoadRequest( iTJSDispatch2 *owner, tTJSNI_Bitmap* bmp
 bool tTVPAsyncImageLoader::PushLoadQueue(iTJSDispatch2 *owner, tTJSNI_Bitmap *bmp,
 	const ttstr &nname, const ttstr &loadname, tTVPGraphicHandlerType *handler,
 	bool touch,
-	const std::shared_ptr<tTVPAsyncTouchBatch>& batch) {
+	const std::shared_ptr<tTVPAsyncTouchBatch>& batch, tTVPGraphicLoadMode mode) {
 	std::unique_ptr<tTVPImageLoadCommand> cmd(new tTVPImageLoadCommand());
 	cmd->owner_ = owner;
 	if (owner) owner->AddRef();
@@ -315,6 +335,7 @@ bool tTVPAsyncImageLoader::PushLoadQueue(iTJSDispatch2 *owner, tTJSNI_Bitmap *bm
 	cmd->path_ = nname;
 	cmd->load_path_ = loadname;
 	cmd->dest_ = new tTVPTmpBitmapImage();
+	cmd->dest_->LoadMode = mode;
 	if (handler) cmd->handler_.reset(new tTVPGraphicHandlerType(*handler));
 	cmd->touch_ = touch;
 	cmd->touch_batch_ = batch;
@@ -383,9 +404,12 @@ void tTVPAsyncImageLoader::LoadImageFromCommand( tTVPImageLoadCommand* cmd ) {
 			}
 		}
 		tTVPStreamHolder holder(cmd->load_path_);
-		(cmd->handler_->Load)(cmd->handler_->FormatData, (void*)cmd->dest_, TVPLoadGraphicAsync_SizeCallback,
-			TVPLoadGraphicAsync_ScanLineCallback, TVPLoadGraphicAsync_MetaInfoPushCallback,
-			holder.Get(), -1, glmNormal );
+		{
+			KrkrNSPerfScope perfDecode(KrkrNSPerfOp::ImageDecode);
+			(cmd->handler_->Load)(cmd->handler_->FormatData, (void*)cmd->dest_, TVPLoadGraphicAsync_SizeCallback,
+				TVPLoadGraphicAsync_ScanLineCallback, TVPLoadGraphicAsync_MetaInfoPushCallback,
+				holder.Get(), -1, cmd->dest_->LoadMode);
+		}
 		if (cmd->touch_ && cmd->dest_->buf) {
 			cmd->touch_batch_->Bytes.fetch_add(tjs_uint64(cmd->dest_->pitch) * cmd->dest_->h,
 				std::memory_order_relaxed);
@@ -409,7 +433,7 @@ void tTVPAsyncImageLoader::ResetTouchImage(tTVPImageLoadCommand *cmd) noexcept {
 }
 
 void tTVPAsyncImageLoader::TouchImages(const std::vector<ttstr> &names,
-	tjs_uint64 limit, tjs_uint64 timeout) {
+	tjs_uint64 limit, tjs_uint64 timeout, tTVPGraphicLoadMode mode) {
 	if (names.empty() || Stopping.load(std::memory_order_acquire)) return;
 	// NoCompact never initializes the allocator or registers compact hooks on
 	// a worker. Initialize the shared engine bitmap on its owning main thread.
@@ -421,19 +445,20 @@ void tTVPAsyncImageLoader::TouchImages(const std::vector<ttstr> &names,
 	// then queues every miss without applying either to decoding.
 	batch->Limit = limit; batch->Timeout = timeout;
 	TouchBatches.push_back(batch);
+	const tjs_uint32 keyidx = mode == glmGrayscale ? TVPTransitionRuleColorKey : TVP_clNone;
 	for (size_t index = 0; index < names.size(); ++index) {
 		if (Stopping.load(std::memory_order_acquire)) {
 			batch->Cancelled.fetch_add(names.size() - index); break;
 		}
 		try {
 			const ttstr nname = TVPNormalizeStorageName(names[index]);
-			if (TVPHasImageCache(nname, glmNormal, 0, 0, TVP_clNone)) { ++batch->CacheHits; continue; }
+			if (TVPHasImageCache(nname, mode, 0, 0, keyidx)) { ++batch->CacheHits; continue; }
 			ttstr loadname;
 			tTVPGraphicHandlerType *handler = NULL;
 			TVPResolveGraphicForAsyncTouch(nname, loadname, handler);
 			// Missing handlers complete through the same worker error path.
 			// Repeated names remain separate FIFO commands until cached.
-			if (PushLoadQueue(NULL, NULL, nname, loadname, handler, true, batch))
+			if (PushLoadQueue(NULL, NULL, nname, loadname, handler, true, batch, mode))
 				++batch->Prepared;
 		} catch (...) {
 			// Reference enqueue/preparation errors propagate synchronously.
@@ -478,17 +503,19 @@ void tTVPAsyncImageLoader::HandleTouchedImage(tTVPImageLoadCommand *cmd) {
 	}
 	if (cmd->result_.length() || !cmd->dest_->buf) return;
 	auto *image = cmd->dest_;
-	if (TVPHasImageCache(cmd->path_, glmNormal, 0, 0, TVP_clNone)) return;
+	const tjs_uint32 keyidx = image->LoadMode == glmGrayscale ? TVPTransitionRuleColorKey : TVP_clNone;
+	if (TVPHasImageCache(cmd->path_, image->LoadMode, 0, 0, keyidx)) return;
 
 	// Main-thread allocation owns the engine bitmap. Cache clear/limit changes
 	// do not cancel queued reference preloads; publication honors current limits.
 	tTVPBaseBitmap bitmap(TVPGetInitialBitmap());
+	if (image->LoadMode == glmGrayscale) bitmap.Recreate(1, 1, 8);
 	bitmap.SetSizeAndImageBuffer(image->w, image->h, image->buf);
 	image->buf = NULL; // The bitmap took ownership only after construction succeeded.
 	image->ReleaseTouchBytes();
 	auto *pairs = image->MetaInfo;
 	image->MetaInfo = NULL; // PushGraphicCache consumes this even on failure.
-	TVPPushGraphicCache(cmd->path_, &bitmap, pairs);
+	TVPPushGraphicCache(cmd->path_, &bitmap, pairs, image->LoadMode);
 	++cmd->touch_batch_->Cached;
 }
 

@@ -2749,8 +2749,9 @@ tjs_int tTJSNI_BaseLayer::GetProvincePixelAtCursor() const
 	if(!window) return 0;
 	tjs_int x = 0, y = 0;
 	static_cast<iTVPWindow *>(window)->GetCursorPos(x, y);
-	KRKRNS_LOG("[province] cursor=(%d,%d) offset=(%d,%d) province=%d",
-		(int)x, (int)y, (int)ImageLeft, (int)ImageTop, ProvinceImage ? 1 : 0);
+	if (krkrsdl2_cursor_trace_enabled())
+		KRKRNS_LOG_DEFERRED("[province] cursor=(%d,%d) offset=(%d,%d) province=%d",
+			(int)x, (int)y, (int)ImageLeft, (int)ImageTop, ProvinceImage ? 1 : 0);
 	// The owner reports primary-layer coordinates; the province image belongs
 	// to this layer, so drop this layer's own offset.
 	x -= ImageLeft;
@@ -6144,6 +6145,7 @@ bool tTJSNI_BaseLayer::CanDrawDirectGPU(const tTVPRect &r, bool visiblecheck,
 }
 
 bool tTJSNI_BaseLayer::BuildDirectGPUScene(std::vector<krkrns::SceneGroup> &groups,
+	std::vector<tTVPBaseBitmap> &transitionFrames,
 	std::size_t target, tjs_int x, tjs_int y, const tTVPRect &r,
 	bool visiblecheck, const char *&reason, const tTJSNI_BaseLayer **failedLayer)
 {
@@ -6154,10 +6156,73 @@ bool tTJSNI_BaseLayer::BuildDirectGPUScene(std::vector<krkrns::SceneGroup> &grou
 	y += rect.top - r.top;
 	tTVPRect destination(rect);
 	destination.set_offsets(x, y);
-	ParentRectToChildRect(rect);
-	const bool group = Opacity != 255 && GetVisibleChildrenCount() != 0;
 	const krkrns::BitmapBlend blend = DisplayType == ltOpaque ? krkrns::BitmapBlend::Copy :
 		(DisplayType == ltAddAlpha ? krkrns::BitmapBlend::AddAlpha : krkrns::BitmapBlend::Alpha);
+	if(InTransition)
+	{
+		// BeforeCompletion has prepared the ordinary layer caches. While
+		// collecting source views we cannot recomplete a subtree that may run
+		// onPaint or change the storage of an already captured bitmap.
+		const auto reject = [&](const char *message) {
+			reason = message;
+			if(failedLayer) *failedLayer = this;
+			return false;
+		};
+		if(!dynamic_cast<const tTVPRepeatableDivisibleTransHandler *>(DivisibleTransHandler))
+			return reject("scene-transition-handler");
+		// Complete() can return a leaf's full image directly, leaving its
+		// unused cache dirty. That image is already a valid transition input.
+		auto *image = GetCompleteMainImage();
+		if(!image && CacheRecalcRegion.GetCount() == 0) image = CacheBitmap;
+		if(!image) return reject("scene-transition-cache");
+		if(TransUpdateType == tutDivisible && (TransDrawable.Src1Bmp != image ||
+			(TransSrc && !TransDrawable.Src2Bmp)))
+			return reject("scene-transition-source");
+		if(TransUpdateType == tutDivisibleFade && TransSrc &&
+			(!TransSrc->GetCacheEnabled() || (TransSrc->CacheRecalcRegion.GetCount() != 0 &&
+				!TransSrc->GetCompleteMainImage())))
+			return reject("scene-transition-source-cache");
+		class tTransitionSceneSource final : public tTVPDrawable
+		{
+			std::vector<tTVPBaseBitmap> &Frames;
+		public:
+			krkrns::SceneDraw Draw;
+			explicit tTransitionSceneSource(std::vector<tTVPBaseBitmap> &frames) : Frames(frames) {}
+			tTVPBaseBitmap *GetDrawTargetBitmap(const tTVPRect &, tTVPRect &) override { return nullptr; }
+			tTVPLayerType GetTargetLayerType() override { return ltOpaque; }
+			void DrawCompleted(const tTVPRect &, tTVPBaseBitmap *bmp, const tTVPRect &clip,
+				tTVPLayerType, tjs_int opacity) override
+			{
+				if(!bmp || !bmp->Is32BPP()) return;
+				// The handler may return a temporary whose holder is released
+				// after this callback. A COW reference also protects it from the
+				// next transition's writes until scene submission finishes.
+				Frames.emplace_back(*bmp);
+				Draw.bitmap = Frames.back().GetBitmap()->GetGPUView();
+				Draw.source = SDL_Rect{clip.left, clip.top, clip.get_width(), clip.get_height()};
+				Draw.opacity = opacity;
+			}
+		} captured(transitionFrames);
+		tTVPRect local(rect);
+		ParentRectToChildRect(local);
+		tTransDrawable transition{};
+		transition.Init(this, &captured);
+		if(TransUpdateType == tutDivisible)
+		{
+			transition.Src1Bmp = TransDrawable.Src1Bmp;
+			if(TransSrc) transition.Src2Bmp = TransDrawable.Src2Bmp;
+		}
+		transition.DrawCompleted(rect, image, local, DisplayType, Opacity);
+		if(!captured.Draw.bitmap.storage)
+			return reject("scene-transition-output");
+		captured.Draw.blend = blend;
+		captured.Draw.destination = SDL_Rect{destination.left, destination.top,
+			destination.get_width(), destination.get_height()};
+		groups[target].draws.push_back(std::move(captured.Draw));
+		return true;
+	}
+	ParentRectToChildRect(rect);
+	const bool group = Opacity != 255 && GetVisibleChildrenCount() != 0;
 	if(group)
 	{
 		krkrns::SceneGroup subtree{};
@@ -6225,7 +6290,7 @@ bool tTJSNI_BaseLayer::BuildDirectGPUScene(std::vector<krkrns::SceneGroup> &grou
 		}
 	}
 	TVP_LAYER_FOR_EACH_CHILD_NOLOCK_BEGIN(child)
-		if(!child->BuildDirectGPUScene(groups, target, x, y, rect, true, reason, failedLayer))
+		if(!child->BuildDirectGPUScene(groups, transitionFrames, target, x, y, rect, true, reason, failedLayer))
 			return false;
 	TVP_LAYER_FOR_EACH_CHILD_NOLOCK_END
 	return true;
@@ -6925,14 +6990,6 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 					&directGroups, &failedLayer, false, &directTransitions);
 			else failedLayer = this;
 		}
-		// The private GPU group graph is built from unmodified layer images;
-		// it cannot yet contain a CPU-produced transition bitmap.
-		if(direct && directGroups && directTransitions)
-		{
-			direct = false;
-			directReason = "transition-group";
-			failedLayer = this;
-		}
 		// Keep the known ordinary traversal unchanged. Only subtrees requiring
 		// whole-group opacity use private GPU scene targets.
 		if(direct)
@@ -6940,9 +6997,10 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 			if(directGroups)
 			{
 				std::vector<krkrns::SceneGroup> scene;
-				// Allocation/graph construction is read-only and precedes all
-				// compositor submissions. Only these allocation failures may
-				// safely return to the original CPU/cache completion.
+				std::vector<tTVPBaseBitmap> transitionFrames;
+				// Prepare source views before submitting any canvas commands.
+				// A built-in transition can be replayed at the same tick if
+				// scene preparation fails and legacy completion is needed.
 				try
 				{
 					KRKRNS_STAGE("layer-scene-build");
@@ -6951,7 +7009,7 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 					root.height = Rect.get_height();
 					root.opaque = true;
 					scene.push_back(std::move(root));
-					direct = BuildDirectGPUScene(scene, 0, 0, 0, Rect, false,
+					direct = BuildDirectGPUScene(scene, transitionFrames, 0, 0, 0, Rect, false,
 						directReason, &failedLayer);
 				}
 				catch(const std::bad_alloc &)
@@ -6964,6 +7022,7 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 					KRKRNS_STAGE("layer-scene-render");
 					direct = RenderDirectGPUScene(drawable, scene, directReason);
 					if(!direct && !failedLayer) failedLayer = this;
+					if(direct && directTransitions) directReason = "transition-scene";
 				}
 			}
 			else
@@ -6974,8 +7033,19 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 			if(direct) Manager->GetUpdateRegionForCompletion().Clear();
 		}
 		if(!direct)
-	#endif
+		{
+			auto &region = Manager->GetUpdateRegionForCompletion();
+			// The legacy traversal visits the layers for each dirty rectangle.
+			// A transition can split one dialogue area into hundreds of pieces,
+			// repeatedly uploading the same full-sized temporary bitmaps.
+			constexpr tjs_int MaxGPUFallbackRects = 16;
+			if(krkrns::GPUCompletionReceiverSlot() && region.GetCount() > MaxGPUFallbackRects)
+				region.Unite();
+			InternalComplete2(region, drawable);
+		}
+	#else
 		InternalComplete2(Manager->GetUpdateRegionForCompletion(), drawable);
+	#endif
 	#ifdef __SWITCH__
 		static tjs_uint64 directFrames = 0, fallbackFrames = 0, directLayerCount = 0;
 		static const char *lastReason = NULL;
@@ -7025,6 +7095,14 @@ void tTJSNI_BaseLayer::CompleteForWindow(tTVPDrawable *drawable)
 #endif
 }
 //---------------------------------------------------------------------------
+tTVPBaseBitmap *tTJSNI_BaseLayer::GetCompleteMainImage()
+{
+	if(MainImage && GetVisibleChildrenCount() == 0 && ImageLeft == 0 && ImageTop == 0 &&
+		MainImage->GetWidth() == GetWidth() && MainImage->GetHeight() == GetHeight())
+		return MainImage;
+	return nullptr;
+}
+//---------------------------------------------------------------------------
 tTVPBaseBitmap * tTJSNI_BaseLayer::Complete(const tTVPRect & rect)
 {
 	class tCompleteDrawable : public tTVPDrawable
@@ -7057,14 +7135,7 @@ tTVPBaseBitmap * tTJSNI_BaseLayer::Complete(const tTVPRect & rect)
 	if(!GetCacheEnabled()) return NULL;
 		// caller must ensure that the caching is enabled
 
-	if(GetVisibleChildrenCount() == 0 && ImageLeft == 0 && ImageTop == 0 &&
-		MainImage->GetWidth() == GetWidth() && MainImage->GetHeight() == GetHeight())
-	{
-		// the layer has no visible children
-		// and entire of the bitmap is the visible area.
-		// simply returns main image
-		return MainImage;
-	}
+	if(auto *image = GetCompleteMainImage()) return image;
 
 	if(CacheRecalcRegion.GetCount() == 0)
 	{
@@ -7810,16 +7881,20 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/getProvincePixel)
 		// handlers decide with.  Log every change of the triple plus a slow
 		// heartbeat, so a run shows both what the hit test is asked and what it
 		// answers at the moment a button is pressed.
-		static int last_x = -100000, last_y = -100000, last_hit = -100000, unchanged = 0;
-		if((int)*param[0] != last_x || (int)*param[1] != last_y || (int)hit != last_hit || unchanged >= 240)
+		if (krkrsdl2_cursor_trace_enabled())
 		{
-			last_x = (int)*param[0];
-			last_y = (int)*param[1];
-			last_hit = (int)hit;
-			unchanged = 0;
-			KRKRNS_LOG("[province] xy=(%d,%d) -> %d", last_x, last_y, last_hit);
+			static int last_x = -100000, last_y = -100000, last_hit = -100000, unchanged = 0;
+			const int x = (int)*param[0], y = (int)*param[1];
+			if (x != last_x || y != last_y || hit != last_hit || unchanged >= 240)
+			{
+				last_x = x;
+				last_y = y;
+				last_hit = (int)hit;
+				unchanged = 0;
+				KRKRNS_LOG_DEFERRED("[province] xy=(%d,%d) -> %d", last_x, last_y, last_hit);
+			}
+			else unchanged++;
 		}
-		else unchanged++;
 		if(result) *result = hit;
 		return TJS_S_OK;
 	}
@@ -11124,6 +11199,7 @@ tjs_int tTJSNI_Font::GetTextWidthDirect(const ttstr & text)
 //---------------------------------------------------------------------------
 tjs_int tTJSNI_Font::GetTextWidth(const ttstr & text)
 {
+	KrkrNSPerfScope perf(KrkrNSPerfOp::FontMeasure);
 	if( Layer ) return Layer->GetTextWidth(text);
 	else return GetTextWidthDirect(text);
 }

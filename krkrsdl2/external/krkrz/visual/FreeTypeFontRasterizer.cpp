@@ -6,6 +6,7 @@
 #include <math.h>
 #include "MsgIntf.h"
 #include "FontSystem.h"
+#include "KrkrNSPerf.h"
 #include "StringUtil.h"
 #include <cmath>
 #include <algorithm>
@@ -14,6 +15,23 @@
 #endif
 
 extern FontSystem* TVPFontSystem;
+
+tTVPFontFaceReuseScope::tTVPFontFaceReuseScope()
+	: Rasterizer(dynamic_cast<FreeTypeFontRasterizer *>(GetCurrentRasterizer()))
+{
+	if (Rasterizer) {
+		Rasterizer->AddRef();
+		++Rasterizer->FaceReuseDepth;
+	}
+}
+
+tTVPFontFaceReuseScope::~tTVPFontFaceReuseScope()
+{
+	if (Rasterizer) {
+		if (--Rasterizer->FaceReuseDepth == 0) Rasterizer->RecentFaces = {};
+		Rasterizer->Release();
+	}
+}
 
 // KRKR-ns: glyph-level fallback to the default font, ported from Kirikiroid2
 // (src/core/visual/FreeTypeFontRasterizer.cpp).  Titles select an embedded
@@ -26,12 +44,10 @@ static bool isUnicodeSpace(char16_t ch)
 		|| ch == 0x205F || ch == 0x3000;
 }
 
-FreeTypeFontRasterizer::FreeTypeFontRasterizer() : RefCount(0), Face(NULL), LastBitmap(NULL) {
+FreeTypeFontRasterizer::FreeTypeFontRasterizer() : RefCount(0), LastBitmap(NULL) {
 	AddRef();
 }
 FreeTypeFontRasterizer::~FreeTypeFontRasterizer() {
-	if( Face ) delete Face;
-	Face = NULL;
 	if( FaceFallback ) delete FaceFallback;
 	FaceFallback = NULL;
 	// Other rasterizers (including TextRender instances) still own FT_Faces.
@@ -44,14 +60,7 @@ void FreeTypeFontRasterizer::AddRef() {
 void FreeTypeFontRasterizer::Release() {
 	RefCount--;
 	LastBitmap = NULL;
-	if( RefCount == 0 ) {
-		if( Face ) delete Face;
-		Face = NULL;
-		if( FaceFallback ) delete FaceFallback;
-		FaceFallback = NULL;
-
-		delete this;
-	}
+	if( RefCount == 0 ) delete this;
 }
 //---------------------------------------------------------------------------
 void FreeTypeFontRasterizer::ApplyFont( class tTVPNativeBaseBitmap *bmp, bool force ) {
@@ -62,7 +71,15 @@ void FreeTypeFontRasterizer::ApplyFont( class tTVPNativeBaseBitmap *bmp, bool fo
 }
 //---------------------------------------------------------------------------
 void FreeTypeFontRasterizer::ApplyFont( const tTVPFont& font ) {
-	CurrentFont = font;
+	LastBitmap = NULL;
+	const auto revision = TVPFontSystem->GetCatalogRevision();
+	const bool catalogChanged = FontCatalogRevision != revision;
+	// Labels on different layers often use the same font. Keep the resolved
+	// face and glyph metrics when only the destination bitmap has changed.
+	if( Face && !catalogChanged && CurrentFont == font ) return;
+
+	KrkrNSPerfScope perf(KrkrNSPerfOp::FontApply);
+	if (catalogChanged) RecentFaces = {};
 	std::vector<tjs_string> faces;
 	tjs_string face = font.Face.AsStdString();
 	// TODO 最初に@があった場合にすべて縦書きとして処理する処理は入っていない、縦書き対応するのなら必要。
@@ -94,17 +111,27 @@ void FreeTypeFontRasterizer::ApplyFont( const tTVPFont& font ) {
 	opt |= (font.Flags & TVP_TF_UNDERLINE) ? TVP_TF_UNDERLINE : 0;
 	opt |= (font.Flags & TVP_TF_STRIKEOUT) ? TVP_TF_STRIKEOUT : 0;
 	opt |= (font.Flags & TVP_TF_FONTFILE) ? TVP_FACE_OPTIONS_FILE : 0;
-	bool recreate = false;
-	if( Face ) {
-		if( Face->GetFontName() != faces[0] || Face->GetOption(TVP_TF_ITALIC) != !!(font.Flags & TVP_TF_ITALIC) || Face->GetOption(TVP_TF_BOLD) != !!(font.Flags & TVP_TF_BOLD)) {
-			delete Face;
-			Face = NULL;
-			Face = new tFreeTypeFace( faces, opt );
-			recreate = true;
+	const bool recreate = !Face || catalogChanged || Face->GetFontName() != faces[0] ||
+		Face->GetOption(TVP_TF_ITALIC) != !!(font.Flags & TVP_TF_ITALIC) ||
+		Face->GetOption(TVP_TF_BOLD) != !!(font.Flags & TVP_TF_BOLD) ||
+		Face->GetOption(TVP_FACE_OPTIONS_FILE) != !!(opt & TVP_FACE_OPTIONS_FILE);
+	if (recreate) {
+		std::unique_ptr<tFreeTypeFace> next;
+		if (FaceReuseDepth && !(opt & TVP_FACE_OPTIONS_FILE)) {
+			for (auto &cached : RecentFaces) {
+				if (!cached || !cached->MatchesFontRequest(faces, opt)) continue;
+				next = std::move(cached);
+				break;
+			}
 		}
-	} else {
-		Face = new tFreeTypeFace( faces, opt );
-		recreate = true;
+		if (!next) next = std::make_unique<tFreeTypeFace>(faces, opt);
+
+		if (FaceReuseDepth && Face && !catalogChanged && !Face->GetOption(TVP_FACE_OPTIONS_FILE)) {
+			Face->PrepareForReuse();
+			if (RecentFaces[0]) RecentFaces[1] = std::move(RecentFaces[0]);
+			RecentFaces[0] = std::move(Face);
+		}
+		Face = std::move(next);
 	}
 	Face->SetHeight( font.Height < 0 ? -font.Height : font.Height );
 	if( recreate == false ) {
@@ -129,7 +156,8 @@ void FreeTypeFontRasterizer::ApplyFont( const tTVPFont& font ) {
 			Face->ClearOption(TVP_TF_STRIKEOUT);
 		}
 	}
-	LastBitmap = NULL;
+	CurrentFont = font;
+	FontCatalogRevision = revision;
 }
 //---------------------------------------------------------------------------
 // KRKR-ns: ported from Kirikiroid2 FreeTypeFontRasterizer::ApplyFallbackFace.

@@ -2,6 +2,7 @@
 
 #include <map>
 #include <array>
+#include <optional>
 #include <string>
 #include <random>
 
@@ -426,7 +427,6 @@ public:
     void setFun(tTJSVariantClosure decryptClo);
     bool load(const ttstr& filePath);
     tTJSVariant root();
-    tTJSVariant readAllObjs(const ttstr& key, tjs_uint32 _objOffset);
     uint32_t readListInfo(std::vector<uint32_t>* target);
     void refreshListInfo(std::vector<uint32_t>* target1, std::vector<uint32_t>* target2);
 
@@ -477,6 +477,8 @@ public:
     void setVariable(const std::string& name, tjs_real value);
 
 private:
+    tTJSVariant readAllObjs(tjs_uint32 offset,
+                           const std::vector<std::optional<ttstr>>& propertyNames);
     tTJSBinaryStream* filePtr = nullptr;
     tjs_int _seed = 0;
     tTJSVariantClosure _decryptClo = NULL;

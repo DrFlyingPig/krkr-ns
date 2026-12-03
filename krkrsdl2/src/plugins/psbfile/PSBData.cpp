@@ -1,6 +1,10 @@
 #include "tjsCommHead.h"
+#include "tjsError.h"
 #include "PSBData.h"
 #include "Platform.h"
+
+#include <algorithm>
+#include <cstdint>
 
 namespace PSB
 {
@@ -68,27 +72,52 @@ bool parsePSBArray(std::vector<tjs_uint32>* target, tjs_int8 n, TJS::tTJSBinaryS
         TVPConsoleLog("bad length type size");
         return false;
     }
-    tjs_uint32 count = 0;
-    stream->ReadBuffer(&count, n);
+    const auto readUnsigned = [](const std::uint8_t* bytes, int width) {
+        std::uint64_t value = 0;
+        for (int i = 0; i < width; ++i)
+            value |= std::uint64_t(bytes[i]) << (i * 8);
+        return value;
+    };
+    std::uint8_t buffer[1024];
+    stream->ReadBuffer(buffer, n);
+    const auto count = readUnsigned(buffer, n);
     if (count > INT32_MAX)
     {
         TVPConsoleLog("Long array is not supported yet");
         return false;
     }
-	tjs_uint8 entryType = 0;
-	stream->ReadBuffer(&entryType, 1);
-	tjs_uint32 entryLength = entryType - static_cast<tjs_uint32>(PSBObjType::NumberN8);
-    target->reserve(count);
-    for (int i = 0; i < count; i++)
+    const int entryWidth = stream->ReadI8LE() - static_cast<int>(PSBObjType::NumberN8);
+    if (entryWidth < 0 || entryWidth > 8)
     {
-        tjs_uint32 result = 0;
-        for (tjs_uint8 j = 0; j < entryLength; ++j)
+        TVPConsoleLog("bad array entry width");
+        return false;
+    }
+    if (entryWidth == 0)
+    {
+        target->insert(target->end(), static_cast<size_t>(count), 0);
+        return true;
+    }
+
+    const auto position = stream->GetPosition();
+    const auto size = stream->GetSize();
+    if (position > size || count * entryWidth > size - position)
+        TJS_eTJSError(TJSReadError);
+
+    target->reserve(target->size() + static_cast<size_t>(count));
+    size_t remaining = static_cast<size_t>(count);
+    while (remaining != 0)
+    {
+        const size_t entries = std::min(remaining, sizeof(buffer) / entryWidth);
+        const size_t bytes = entries * entryWidth;
+        stream->ReadBuffer(buffer, static_cast<tjs_uint>(bytes));
+        for (size_t offset = 0; offset < bytes; offset += entryWidth)
         {
-			tjs_uint8 value = 0;
-			stream->ReadBuffer(&value, 1);
-			result |= static_cast<tjs_uint32>(value) << (j * 8);
+            const auto value = readUnsigned(buffer + offset, entryWidth);
+            if (value > UINT32_MAX)
+                TJS_eTJSError(TJSReadError);
+            target->push_back(static_cast<tjs_uint32>(value));
         }
-        target->push_back(result);
+        remaining -= entries;
     }
     return true;
 }

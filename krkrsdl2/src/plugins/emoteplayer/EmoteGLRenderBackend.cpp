@@ -1,4 +1,4 @@
-#include "KrkrNSPaths.h"
+﻿#include "KrkrNSPaths.h"
 #include "EmoteGLRenderBackend.h"
 #include "KrkrNSLog.h"
 #include "KrkrNSProf.h"
@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -140,7 +141,7 @@ void main() {
     X(PFNGLBLENDFUNCSEPARATEPROC, BlendFuncSeparate) \
     X(PFNGLBLENDEQUATIONSEPARATEPROC, BlendEquationSeparate) \
     X(PFNGLCLEARCOLORPROC, ClearColor) X(PFNGLCLEARPROC, Clear) \
-    X(PFNGLPIXELSTOREIPROC, PixelStorei) X(PFNGLREADPIXELSPROC, ReadPixels) X(PFNGLFLUSHPROC, Flush) \
+    X(PFNGLPIXELSTOREIPROC, PixelStorei) X(PFNGLFLUSHPROC, Flush) \
     X(PFNGLGETINTEGERVPROC, GetIntegerv) X(PFNGLISENABLEDPROC, IsEnabled)
 }
 
@@ -149,6 +150,19 @@ struct EmoteGLRenderBackend::Impl
 #define DECLARE_GL(type, name) type name = nullptr;
     EMOTE_GL_FUNCTIONS(DECLARE_GL)
 #undef DECLARE_GL
+    PFNGLREADPIXELSPROC ReadPixelsRaw = nullptr;
+    // Every GPU->CPU transfer goes through here.  The measured cost is what the
+    // half-rate path needs: a wall clock around LockTarget or draw() also counts
+    // raster and layer notify, which made light scenes look heavy.
+    void ReadPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* pixels)
+    {
+        const Uint64 t0 = SDL_GetPerformanceCounter();
+        ReadPixelsRaw(x, y, w, h, format, type, pixels);
+        const Uint64 freq = SDL_GetPerformanceFrequency();
+        if (freq)
+            krkrsdl2_prof_emote_pixel_read(
+                double(SDL_GetPerformanceCounter() - t0) * 1000.0 / double(freq));
+    }
     struct Image
     {
         int width, height;
@@ -201,14 +215,16 @@ struct EmoteGLRenderBackend::Impl
     GLuint drawProgram = 0, drawTexture = 0, drawMask = 0;
     int drawBlend = -1, drawViewW = -1, drawViewH = -1;
     int drawEnableMask = -1, drawColorEnabled = -1, drawMultiply = -1;
-    float drawOpacity = -1.0f;
+    float drawOpacity = 0.0f;
+    bool drawOpacityValid = false;
     bool drawAttribsReady = false;
     void invalidateDrawState()
     {
         drawTarget = nullptr; drawProgram = 0; drawTexture = 0; drawMask = 0;
         drawBlend = -1; drawViewW = -1; drawViewH = -1;
         drawEnableMask = -1; drawColorEnabled = -1; drawMultiply = -1;
-        drawOpacity = -1.0f;
+        drawOpacityValid = false;
+        drawAttribsReady = false;
     }
     GLint textureLoc, maskLoc, enableMaskLoc, viewportLoc, opacityLoc, colorEnabledLoc, multiplyColorLoc, colorLoc;
     Image* target = nullptr;
@@ -294,7 +310,13 @@ struct EmoteGLRenderBackend::Impl
     {
         Impl& self;
         bool owner;
-        explicit Scope(Impl& self) : self(self), owner(!self.active) { self.require(); }
+        explicit Scope(Impl& self) : self(self), owner(!self.active)
+        {
+            self.require();
+            // Resource creation, destruction and updates can bind their own
+            // framebuffer/texture even inside an active drawing session.
+            self.invalidateDrawState();
+        }
         ~Scope() { if (owner) self.end(); }
     };
     GLuint compile(GLenum type, const char* source)
@@ -393,6 +415,8 @@ struct EmoteGLRenderBackend::Impl
 #define LOAD_GL(type, name) name = reinterpret_cast<type>(SDL_GL_GetProcAddress("gl" #name)); if (!name) throw std::runtime_error("Missing gl" #name);
             EMOTE_GL_FUNCTIONS(LOAD_GL)
 #undef LOAD_GL
+            ReadPixelsRaw = reinterpret_cast<PFNGLREADPIXELSPROC>(SDL_GL_GetProcAddress("glReadPixels"));
+            if (!ReadPixelsRaw) throw std::runtime_error("Missing glReadPixels");
             const char* version = reinterpret_cast<const char*>(GetString(GL_VERSION));
             const char* extensions = reinterpret_cast<const char*>(GetString(GL_EXTENSIONS));
             if (version && std::strstr(version, "OpenGL ES 2.") &&
@@ -418,8 +442,18 @@ struct EmoteGLRenderBackend::Impl
             multiplyColorLoc = GetUniformLocation(program, "multiplyColor");
             colorLoc = GetUniformLocation(program, "uniformColor");
             const GLint bgraSwapLoc = GetUniformLocation(program, "bgraSwap");
+            // Both sampler uniforms default to unit zero. The mask must sample
+            // unit one, where DrawMesh binds the mask texture.
+            UseProgram(program);
+            if (textureLoc >= 0) Uniform1i(textureLoc, 0);
+            if (maskLoc >= 0) Uniform1i(maskLoc, 1);
             if (bgraSwapLoc >= 0)
+            {
+                // Uniform updates apply to the current program, not the one
+                // used to obtain the location. This private context starts
+                // with no program bound.
                 Uniform1i(bgraSwapLoc, gEmoteDirectComposition ? 1 : 0);
+            }
             GenBuffers(1, &vbo); GenBuffers(1, &ibo);
             Disable(GL_DEPTH_TEST); Disable(GL_SCISSOR_TEST); Disable(GL_CULL_FACE);
             Enable(GL_BLEND);
@@ -817,6 +851,9 @@ struct EmoteGLRenderBackend::Impl
                 gl.ClearColor(0, 0, 0, 0);
                 gl.BindFramebuffer(GL_FRAMEBUFFER, image.fbo);
                 gl.Viewport(0, 0, image.width, image.height);
+                // The comparison pass repoints attribute 0 at damageVbo.
+                // Restoring buffer bindings does not restore attribute pointers.
+                gl.invalidateDrawState();
             }
         };
         {
@@ -1014,18 +1051,26 @@ struct EmoteGLRenderBackend::Impl
             const int width = std::min(tile, rect.x + rect.w - x);
             const std::size_t row = std::size_t(width) * 4;
             const std::size_t bytes = row * rect.h;
-            readScratch.resize(bytes);
+            // A full-width tile has the same row pitch as the CPU mirror, so
+            // GL can write it directly without a second full-frame memcpy.
+            // Partial-width tiles still need a tightly packed scratch buffer.
+            const bool direct = x == 0 && width == image.width;
+            if (!direct) readScratch.resize(bytes);
+            uint8_t* pixels = direct
+                ? image.pixels.data() + std::size_t(rect.y) * destinationRow
+                : readScratch.data();
             {
                 KrkrNSPerfScope perf(KrkrNSPerfOp::GpuReadback);
-                ReadPixels(x, rect.y, width, rect.h, GL_RGBA, GL_UNSIGNED_BYTE, readScratch.data());
+                ReadPixels(x, rect.y, width, rect.h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
                 checkResidentError("read-rect");
                 perf.Bytes(bytes);
             }
             ++residentStats.dataRects;
             residentStats.dataBytes += bytes;
-            for (int y = 0; y < rect.h; ++y)
-                std::memcpy(image.pixels.data() + std::size_t(rect.y + y) * destinationRow + std::size_t(x) * 4,
-                            readScratch.data() + std::size_t(y) * row, row);
+            if (!direct)
+                for (int y = 0; y < rect.h; ++y)
+                    std::memcpy(image.pixels.data() + std::size_t(rect.y + y) * destinationRow + std::size_t(x) * 4,
+                                readScratch.data() + std::size_t(y) * row, row);
         }
     }
     void readResidentFull(Image& image)
@@ -1052,46 +1097,16 @@ struct EmoteGLRenderBackend::Impl
                     readResidentFull(image);
                     copyResidentBaseline(image);
                 }
-                else if (image.cleared)
-                {
-                    // A clear only zeroes the target. Let the damage map decide
-                    // which pixels actually have to come back: a full read here
-                    // cost 11 MB per lock on every cleared frame (~21 ms), and
-                    // the map already reports the erased pixels as changed.
-                    readDamageMap(image);
-                    krkrns_emote_readback::Plan plan;
-                    if (!krkrns_emote_readback::BuildPlan(image.damagePixels.data(),
-                        image.damagePixels.size(), std::size_t(image.damageWidth) * 4,
-                        image.width, image.height, readTileWidth, plan, 256))
-                        throw std::runtime_error("E-mote damage readback plan invalid");
-                    if (plan.rects.empty())
-                    {
-                        ++residentStats.cacheHits;
-                        image.layerDamage.SetDamage({});
-                    }
-                    else
-                    {
-                        for (const auto& rect : plan.rects)
-                            readResidentRect(image, rect);
-                        copyResidentBaselineRects(image, plan.rects);
-                        EmoteLayerBounds bounds{image.width, image.height, 0, 0};
-                        for (const auto& rect : plan.rects)
-                        {
-                            bounds.left = std::min(bounds.left, rect.x);
-                            bounds.top = std::min(bounds.top, rect.y);
-                            bounds.right = std::max(bounds.right, rect.x + rect.w);
-                            bounds.bottom = std::max(bounds.bottom, rect.y + rect.h);
-                        }
-                        image.layerDamage.SetDamage(bounds);
-                    }
-                }
-                else if (!image.dirtyValid)
+                else if (!image.cleared && !image.dirtyValid)
                 {
                     ++residentStats.cacheHits;
                     image.layerDamage.SetDamage({});
                 }
                 else
                 {
+                    // A clear can erase previous pixels even when no mesh was
+                    // drawn. Compare it too, and use the same coalescing plan
+                    // as a dirty frame: both maps describe complete damage.
                     readDamageMap(image);
                     krkrns_emote_readback::Plan plan;
                     // The budget bounds glReadPixels call count, not bytes. On
@@ -1125,7 +1140,10 @@ struct EmoteGLRenderBackend::Impl
                                 image.width, image.height, readTileWidth, coarse, 256, gap))
                                 continue;
                             if (coarse.rects.empty() || coarse.readCalls >= best.readCalls) continue;
-                            if (coarse.tilesRead > best.tilesRead * 8) continue;
+                            // Bound total over-read against the original sparse
+                            // plan; comparing with the last candidate permits
+                            // the limit to multiply again at every wider gap.
+                            if (coarse.tilesRead > plan.tilesRead * 8) continue;
                             best = std::move(coarse);
                         }
                         if (best.readCalls < plan.readCalls)
@@ -1230,17 +1248,31 @@ struct EmoteGLRenderBackend::Impl
                 (unsigned long long)residentStats.probeCopies, (unsigned long long)residentStats.peakGPUBytes);
     }
 #endif
-    void* create(int width, int height, bool renderTarget)
+    void* create(int width, int height, bool renderTarget, const std::uint8_t* initialPixels = nullptr)
     {
         if (width <= 0 || height <= 0) return nullptr;
+        const auto bytes = std::uint64_t(width) * height * 4;
+        if (bytes > std::uint64_t((std::numeric_limits<std::ptrdiff_t>::max)())) return nullptr;
         Scope scope(*this);
         auto image = std::make_unique<Image>();
         image->width = width; image->height = height; image->target = renderTarget;
         if (renderTarget && !primaryAssigned) { image->primary = true; primaryAssigned = true; }
-        image->pixels.resize(size_t(width) * height * 4);
+        if (initialPixels) image->pixels.assign(initialPixels, initialPixels + std::size_t(bytes));
+        else image->pixels.resize(std::size_t(bytes));
         GenTextures(1, &image->texture);
+        if (!image->texture) return nullptr;
         BindTexture(GL_TEXTURE_2D, image->texture);
-        TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, image->pixels.data());
+        drawTexture = 0;
+        TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                   initialPixels ? nullptr : image->pixels.data());
+        if (initialPixels)
+        {
+            // Allocate the storage without uploading a blank level. Keep the
+            // populated upload identical to UpdateTexture and build mipmaps once.
+            PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                         image->pixels.data());
+        }
         TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, renderTarget ? GL_LINEAR : GL_LINEAR_MIPMAP_LINEAR);
@@ -1257,6 +1289,11 @@ struct EmoteGLRenderBackend::Impl
             }
         }
         else GenerateMipmap(GL_TEXTURE_2D);
+        if (initialPixels && GetError() != GL_NO_ERROR)
+        {
+            DeleteTextures(1, &image->texture);
+            return nullptr;
+        }
         auto* result = image.get();
         try { images.push_back(std::move(image)); }
         catch (...)
@@ -1356,7 +1393,7 @@ struct EmoteGLRenderBackend::Impl
         bind(&target);
         PixelStorei(GL_PACK_ALIGNMENT, 1);
         std::vector<uint8_t> scratch(size_t(target.width) * target.height * 4);
-        ReadPixels(0, 0, target.width, target.height, GL_RGBA, GL_UNSIGNED_BYTE, scratch.data());
+        readPixels(&target, scratch.data(), readTileWidth, true);
         // The guarantee the layer consumes is "every pixel this read refreshed
         // is current". A clear refreshes everything; otherwise only the damage
         // rectangle is refreshed and the rest of the mirror is legitimately
@@ -1657,12 +1694,39 @@ bool EmoteGLRenderBackend::GetTargetSize(void* target, int& width, int& height) 
     return true;
 }
 void* EmoteGLRenderBackend::CreateTexture(int w, int h) { return impl->create(w, h, false); }
+void* EmoteGLRenderBackend::CreateTextureWithPixels(int width, int height, const std::uint8_t* pixels, int pitch)
+{
+#ifdef __SWITCH__
+    static const bool enabled = [] {
+        if (std::FILE* marker = std::fopen(KRKRNS_BASE_A "/emote-legacy-texture.txt", "rb"))
+        {
+            std::fclose(marker);
+            return false;
+        }
+        KRKRNS_LOG("[emote] initialized texture upload enabled");
+        return true;
+    }();
+#else
+    constexpr bool enabled = true;
+#endif
+    if (enabled && pixels && std::int64_t(width) * 4 == pitch)
+    {
+        if (auto* texture = impl->create(width, height, false, pixels)) return texture;
+    }
+    return iTVPRenderBackend::CreateTextureWithPixels(width, height, pixels, pitch);
+}
 void EmoteGLRenderBackend::DestroyTarget(void* target) { impl->destroy(target); }
 void EmoteGLRenderBackend::DestroyTexture(void* texture) { impl->destroy(texture); }
 void EmoteGLRenderBackend::SetTarget(void* target)
 {
     impl->target = impl->find(target);
-    if (impl->target && impl->target->target) impl->bind(impl->target);
+    if (impl->target && impl->target->target)
+    {
+        impl->bind(impl->target);
+        // bind() has already selected the framebuffer and viewport. Preserve
+        // that fact so the immediately following DrawMesh does not bind twice.
+        impl->drawTarget = impl->target;
+    }
     else impl->target = nullptr;
 }
 void EmoteGLRenderBackend::ClearTarget(bool clear)
@@ -1713,8 +1777,10 @@ uint8_t* EmoteGLRenderBackend::LockTarget(void* handle, int& pitch)
             // deliver pixels, so degrade to the plain read instead.
             KRKRNS_LOG("[emote-resident] lock fallback: %s", error.what());
             for (int i = 0; i < 16 && impl->GetError() != GL_NO_ERROR; ++i) {}
+#if defined(KRKRNS_EMOTE_RESIDENT_READBACK)
             target->residentUnavailable = true;
             target->previousValid = false;
+#endif
             impl->bind(target);
             impl->readPixels(target, target->pixels.data(), impl->readTileWidth);
         }
@@ -1892,7 +1958,12 @@ void EmoteGLRenderBackend::DrawMesh(const float* vertices, int count, const uint
         gl.Uniform2f(gl.viewportLoc, float(gl.target->width), float(gl.target->height));
         gl.drawViewW = gl.target->width; gl.drawViewH = gl.target->height;
     }
-    if (gl.drawOpacity != opacity) { gl.Uniform1f(gl.opacityLoc, opacity); gl.drawOpacity = opacity; }
+    if (!gl.drawOpacityValid || gl.drawOpacity != opacity)
+    {
+        gl.Uniform1f(gl.opacityLoc, opacity);
+        gl.drawOpacity = opacity;
+        gl.drawOpacityValid = true;
+    }
     const int colorEnabled = gl.blend == 21 ? 1 : 0;
     if (gl.drawColorEnabled != colorEnabled) { gl.Uniform1i(gl.colorEnabledLoc, colorEnabled); gl.drawColorEnabled = colorEnabled; }
     const int multiplyColor = gl.blend == 19 ? 1 : 0;
@@ -1929,17 +2000,27 @@ void EmoteGLRenderBackend::DrawMesh(const float* vertices, int count, const uint
     // what this frame actually touched (a0 clip space -> framebuffer pixels).
     {
         float minX = 1e9f, maxX = -1e9f, minY = 1e9f, maxY = -1e9f;
+        bool finite = true;
         for (int i = 0; i < count; ++i)
         {
             const float x = vertices[i * 4 + 0], y = vertices[i * 4 + 1];
+            if (!std::isfinite(x) || !std::isfinite(y)) { finite = false; break; }
             if (x < minX) minX = x;
             if (x > maxX) maxX = x;
             if (y < minY) minY = y;
             if (y > maxY) maxY = y;
         }
-        if (minX <= maxX && minY <= maxY)
+        if (!finite)
+        {
+            gl.target->markDirty(0, 0, gl.target->width, gl.target->height);
+        }
+        else if (minX <= maxX && minY <= maxY)
         {
             const float w = float(gl.target->width), h = float(gl.target->height);
+            // Clip before conversion to integer: finite but enormous clip-space
+            // coordinates otherwise overflow float-to-int conversion.
+            minX = std::clamp(minX, -1.0f, 1.0f); maxX = std::clamp(maxX, -1.0f, 1.0f);
+            minY = std::clamp(minY, -1.0f, 1.0f); maxY = std::clamp(maxY, -1.0f, 1.0f);
             // 1px margin absorbs the linear-filter footprint at the edges.
             const int x0 = std::max(0, int(std::floor((minX + 1.0f) * 0.5f * w)) - 1);
             const int x1 = std::min(gl.target->width, int(std::ceil((maxX + 1.0f) * 0.5f * w)) + 1);

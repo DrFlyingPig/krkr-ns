@@ -3,10 +3,8 @@
 #include "MsgIntf.h"
 #include "tjsDictionary.h"
 #ifdef __SWITCH__
-#include "KrkrNSLog.h"
-#endif
-#ifdef __SWITCH__
-#include "ThreadIntf.h"
+#include "LayerBitmapIntf.h"
+#include "GraphicsLoadThread.h"
 #endif
 
 #include <algorithm>
@@ -45,20 +43,7 @@ void TVPLoadWEBP(void *, void *callbackdata,
 		width <= 0 || height <= 0 || width >= 65536 || height >= 65536)
 		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("Invalid WebP image"));
 
-	sizecallback(callbackdata, static_cast<tjs_uint>(width), static_cast<tjs_uint>(height));
-
-	if (mode == glmPalettized)
-		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP does not support palettized loading"));
-
-	const size_t stride = static_cast<size_t>(width) * 4;
-	if (static_cast<size_t>(height) > std::numeric_limits<size_t>::max() / stride)
-		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("Invalid WebP output size"));
-	const size_t decodedBytes = stride * static_cast<size_t>(height);
-	// libwebp fills every output pixel before we expose a scanline. Avoid a
-	// redundant full-image zero pass, but retain the tight temporary: callback
-	// rows are not required to be contiguous or to have a particular pitch.
-	std::unique_ptr<uint8_t[]> decoded(new uint8_t[decodedBytes]);
-	const auto decode = [&](bool threaded) {
+	const auto decode = [&](uint8_t *pixels, int pitch, bool bottomUp) {
 		WebPDecoderConfig config;
 		if (!WebPInitDecoderConfig(&config))
 			TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP decoder initialization failed"));
@@ -68,30 +53,47 @@ void TVPLoadWEBP(void *, void *callbackdata,
 		} decoderBufferScope{&config.output};
 		config.output.colorspace = mode == glmNormalRGBA ? MODE_RGBA : MODE_BGRA;
 		config.output.is_external_memory = 1;
-		config.output.u.RGBA.rgba = decoded.get();
-		config.output.u.RGBA.stride = static_cast<int>(stride);
-		config.output.u.RGBA.size = decodedBytes;
-		config.options.use_threads = threaded;
-		return WebPDecode(data.data(), data.size(), &config);
+		config.output.u.RGBA.rgba = pixels;
+		config.output.u.RGBA.stride = pitch;
+		config.output.u.RGBA.size = static_cast<size_t>(pitch) * height;
+		config.options.flip = bottomUp;
+		// Use libwebp's single-threaded path. Its worker has crashed on Switch.
+		if (WebPDecode(data.data(), data.size(), &config) != VP8_STATUS_OK)
+			TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP decode failed"));
 	};
-	bool threaded = false;
 #ifdef __SWITCH__
-	// KRKR-ns (2026-11-05): libwebp's decoder worker threads are disabled here.
-	// A deterministic crash in one Yuzusoft title loads a 1 MB WebP character
-	// sheet right after several TLG loads; the log reached the RIFF signature and
-	// then the process died with an invalid guest PC, which is the signature of a
-	// worker thread the engine cannot join safely.  Decoding stays correct and
-	// only a few milliseconds slower per large image.
-	threaded = false;
-	(void)TVPGetProcessorNum();
+	bool unpadding = false;
+	if ((mode == glmNormal || mode == glmNormalRGBA) &&
+		TVPCanDecodeWebPToBitmap(callbackdata, sizecallback, scanlinecallback, width, height, unpadding))
+	{
+		// Decode straight into native pixels and publish only on success.
+		tTVPBaseBitmap bitmap(width, height, 32, unpadding);
+		const int pitch = bitmap.GetPitchBytes();
+		const bool bottomUp = pitch < 0;
+		auto *pixels = static_cast<uint8_t *>(bitmap.GetScanLineForWrite(bottomUp ? height - 1 : 0));
+		decode(pixels, bottomUp ? -pitch : pitch, bottomUp);
+		TVPCommitDecodedWebP(callbackdata, bitmap);
+		return;
+	}
+	tjs_uint8 *asyncPixels = nullptr;
+	int asyncPitch = 0;
+	if ((mode == glmNormal || mode == glmNormalRGBA) &&
+		TVPPrepareAsyncWebPOutput(callbackdata, sizecallback, scanlinecallback,
+			width, height, asyncPixels, asyncPitch))
+	{
+		decode(asyncPixels, asyncPitch, true);
+		return;
+	}
 #endif
-	VP8StatusCode status = decode(threaded);
-	// A worker cannot always be created under memory/thread pressure. Retain
-	// the old single-thread decoder as recovery, with fresh decoder state and
-	// the same private output. No partial pixels reach callbacks on failure.
-	if (threaded && status == VP8_STATUS_OUT_OF_MEMORY) status = decode(false);
-	if (status != VP8_STATUS_OK)
-		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP decode failed"));
+	sizecallback(callbackdata, static_cast<tjs_uint>(width), static_cast<tjs_uint>(height));
+	if (mode == glmPalettized)
+		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP does not support palettized loading"));
+
+	const int stride = width * 4;
+	if (static_cast<size_t>(height) > std::numeric_limits<size_t>::max() / stride)
+		TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("Invalid WebP output size"));
+	std::unique_ptr<uint8_t[]> decoded(new uint8_t[static_cast<size_t>(stride) * height]);
+	decode(decoded.get(), stride, false);
 
 	for (int y = 0; y < height; ++y)
 	{

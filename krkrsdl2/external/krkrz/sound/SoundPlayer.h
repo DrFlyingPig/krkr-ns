@@ -62,6 +62,10 @@ public:
 	bool HasStream() const { return Stream != nullptr; }
 	bool IsPaused() const { return Paused; }
 	void SetPsused( bool paused );
+#ifdef __SWITCH__
+	bool SetPaused(bool paused);
+#endif
+	// Logical playback still owns its buffers and callbacks while paused.
 	bool IsPlaying() const { return Playing; }
 	bool Update();
 	tjs_int64 GetCurrentPlayingPosition();
