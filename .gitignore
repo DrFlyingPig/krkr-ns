@@ -39,3 +39,9 @@ design/
 tools/*
 !tools/build_ffmpeg_switch.sh
 !tools/ffmpeg-horizon.patch
+
+# 原生 E-mote 工作目录：实现源码入库，构建产物与本地测试夹具保持本地
+emote-native/fixtures/
+emote-native/notes/
+emote-native/replacement/emoteplayer/build-host/
+emote-native/replacement/emoteplayer/build-switch/

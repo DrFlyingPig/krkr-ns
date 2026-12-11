@@ -154,6 +154,7 @@ private:
 	tjs_int Cursor = 0; // mouse cursor
 #ifdef __SWITCH__
 	tjs_uint64 InputSerial = 0;
+	tjs_uint64 ResizeSerial = 0;
 #endif
 
 protected:
@@ -205,6 +206,7 @@ public:
 	virtual bool CanDeliverEvents() const = 0; // implement this in each platform
 #ifdef __SWITCH__
 	tjs_uint64 GetInputSerial() const { return InputSerial; }
+	tjs_uint64 GetResizeSerial() const { return ResizeSerial; }
 	void NotePointerInput() { ++InputSerial; }
 #endif
 

@@ -2300,6 +2300,10 @@ tTJSBinaryStream * TVPCreateStream(const ttstr & _name, tjs_uint32 flags)
 //---------------------------------------------------------------------------
 // TVPClearStorageCaches
 //---------------------------------------------------------------------------
+#ifdef __SWITCH__
+extern void TVPClearLocalDirCache();
+#endif
+
 void TVPClearStorageCaches()
 {
 	// Directory and plugin operations may have no outer stream lock.
@@ -2313,6 +2317,9 @@ void TVPClearStorageCaches()
 	// system-save probe during a game's boot.
 	TVPClearXP3SegmentCache();
 	TVPClearAutoPathLookupCache();
+#ifdef __SWITCH__
+	TVPClearLocalDirCache();
+#endif
 #ifdef KRKRNS_RETAIN_AUTOPATH_INDEX
 	TVPDeferAutoPathFolderValidation(0);
 #endif
@@ -2341,6 +2348,9 @@ static void TVPClearStorageCachesForWrite(const ttstr &storageName)
 	tTJSCriticalSectionHolder cs_holder(TVPCreateStreamCS);
 	TVPClearXP3SegmentCache();
 	TVPClearAutoPathLookupCache();
+#ifdef __SWITCH__
+	TVPClearLocalDirCache();
+#endif
 	if (TVPWriteTouchesIndexedFolder(storageName)) TVPDeferAutoPathFolderValidation(0);
 }
 #endif

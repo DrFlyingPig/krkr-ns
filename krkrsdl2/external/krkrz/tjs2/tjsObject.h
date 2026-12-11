@@ -94,11 +94,16 @@ class tTJSDispatch : public iTJSDispatch2
 	virtual void BeforeDestruction(void) {;}
 	bool BeforeDestructionCalled;
 		// BeforeDestruction will be certainly called before object destruction
+	tjs_uint8 ExactProofFlags;
 private:
 	tjs_uint RefCount;
 public:
 	tTJSDispatch();
 	virtual ~tTJSDispatch();
+
+	inline tjs_uint8 GetExactProofFlags() const noexcept { return ExactProofFlags; }
+	inline void SetExactProofFlags(tjs_uint8 mask) noexcept { ExactProofFlags |= mask; }
+	inline void ClearExactProofFlags(tjs_uint8 mask) noexcept { ExactProofFlags &= static_cast<tjs_uint8>(~mask); }
 
 //	bool DestructionTrace;
 
@@ -370,6 +375,36 @@ public:
 };
 //---------------------------------------------------------------------------
 /*]*/
+
+} // namespace TJS
+namespace krkr_exact_proof {
+inline DispatchHold::DispatchHold(TJS::tTJSDispatch *a, iTJSDispatch2 *b) {
+	const bool aPending = a && (a->GetExactProofFlags() & kFlagPending);
+	const bool bMaybe = (b && b != static_cast<iTJSDispatch2 *>(a) &&
+	                     g_active_count.load(std::memory_order_relaxed) != 0);
+	if (KRKR_PROOF_UNLIKELY(aPending || bMaybe))
+		InitSlow(a, b);
+}
+inline void AccessFast(TJS::tTJSDispatch *object) {
+	if (KRKR_PROOF_UNLIKELY(object && (object->GetExactProofFlags() & kFlagPending)))
+		Access(object);
+}
+inline void ForgetFast(TJS::tTJSDispatch *object) noexcept {
+	if (KRKR_PROOF_UNLIKELY(object && (object->GetExactProofFlags() & kFlagPending)))
+		Forget(object);
+}
+inline bool BeforeClassMutationFast(TJS::tTJSDispatch *object) {
+	if (KRKR_PROOF_UNLIKELY(object && (object->GetExactProofFlags() & kFlagFactory) &&
+	                        g_active_count.load(std::memory_order_relaxed) != 0))
+		return BeforeClassMutation(object);
+	return false;
+}
+inline void BeforeStoredEnumFast(TJS::tTJSDispatch *object) {
+	if (KRKR_PROOF_UNLIKELY(object && (object->GetExactProofFlags() & kFlagPending)))
+		BeforeStoredEnum(object);
+}
+} // namespace krkr_exact_proof
+namespace TJS {
 
 
 
@@ -733,7 +768,7 @@ public:
 	template<typename Consumer> void EnumStoredMembers(Consumer consumer) const
 	{
 		::krkr_exact_proof::DispatchHold proofHold(const_cast<tTJSCustomObject *>(this),nullptr);
-		::krkr_exact_proof::BeforeStoredEnum(const_cast<tTJSCustomObject *>(this));
+		::krkr_exact_proof::BeforeStoredEnumFast(const_cast<tTJSCustomObject *>(this));
 		auto call = [&consumer](const tTJSSymbolData *data) {
 			if (!(data->SymFlags & TJS_SYMBOL_USING)) return;
 			tjs_uint32 flags = 0;

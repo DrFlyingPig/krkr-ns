@@ -18,8 +18,6 @@
 #include "SystemImpl.h"
 #include "TVPWindow.h"
 #include "SysInitIntf.h"
-// E-mote state that outlives the script engine; reset on an engine restart.
-#include "../../plugins/emoteplayer/emoteplayer_reset.h"
 #include "SysInitImpl.h"
 #include "CharacterSet.h"
 #include "WaveImpl.h"
@@ -32,6 +30,7 @@
 #include "SevenZipArchive.h"
 #include "SDLBitmapCompletion.h"
 #ifdef __SWITCH__
+#include "host/emote_lifecycle.h"
 #include "SDLBitmapCompositor.h"
 #include "SwitchGamepad.h"
 #endif
@@ -7641,7 +7640,6 @@ static void krkrsdl2_reinitialize_engine()
 	// tTJSObjectProxy::PropGet -> tTJSCustomObject::Find.
 	KRKRNS_LOG("[reinit] step 4: drop plugin-side session caches");
 	{
-		emoteplayer::krkrsdl2_emote_reset_motion_work_layer();
 		// The E-mote render backend caches SDL textures/targets built against
 		// the renderer that just died with the old engine.  Its own
 		// "renderer changed" check compares pointers, and the allocator often

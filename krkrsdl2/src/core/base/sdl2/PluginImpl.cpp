@@ -79,6 +79,9 @@ extern "C" void krkrsdl2_link_varfile_plugin();
 extern "C" void krkrsdl2_link_savestruct_plugin();
 extern "C" void krkrsdl2_link_getsample_plugin();
 extern "C" void krkrsdl2_link_wutcwf_plugin();
+extern "C" void krkrsdl2_link_wfbasiceffect_plugin();
+extern "C" void krkrsdl2_link_wftypicaldsp_plugin();
+extern "C" void krkrsdl2_link_wumultitrack_plugin();
 #ifdef KRKRSDL2_ENABLE_ALPHAMOVIE
 extern "C" void krkrsdl2_link_alphamovie_plugin();
 #endif
@@ -606,6 +609,9 @@ bool krkrsdl2_is_builtin_plugin_name(const ttstr & short_name)
 		short_name == TJS_W("dirlist.dll") ||
 		short_name == TJS_W("getsample.dll") ||
 		short_name == TJS_W("wutcwf.dll") ||
+		short_name == TJS_W("wfbasiceffect.dll") ||
+		short_name == TJS_W("wftypicaldsp.dll") ||
+		short_name == TJS_W("wumultitrack.dll") ||
 		short_name == TJS_W("win32dialog.dll") ||
 		short_name == TJS_W("savestruct.dll") ||
 		// fstat.dll: the read-only half of krkrsdl3's plugins/fstat.cpp is
@@ -697,6 +703,9 @@ void TVPLoadPlugin(const ttstr & name)
 		krkrsdl2_link_savestruct_plugin();
 		krkrsdl2_link_getsample_plugin();
 		krkrsdl2_link_wutcwf_plugin();
+		krkrsdl2_link_wfbasiceffect_plugin();
+		krkrsdl2_link_wftypicaldsp_plugin();
+		krkrsdl2_link_wumultitrack_plugin();
 		krkrsdl2_link_scriptsex_plugin();
 		krkrsdl2_link_layerexdraw_plugin();
 		krkrsdl2_link_extrans_plugin();
@@ -709,6 +718,9 @@ void TVPLoadPlugin(const ttstr & name)
 			short_name == TJS_W("savestruct.dll") ||
 			short_name == TJS_W("getsample.dll") ||
 			short_name == TJS_W("wutcwf.dll") ||
+			short_name == TJS_W("wfbasiceffect.dll") ||
+			short_name == TJS_W("wftypicaldsp.dll") ||
+			short_name == TJS_W("wumultitrack.dll") ||
 			short_name == TJS_W("scriptsex.dll") ||
 			short_name == TJS_W("layerexdraw.dll") ||
 			short_name == TJS_W("extrans.dll"))

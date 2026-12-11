@@ -1902,7 +1902,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return FuncCallByNum(flag, idx, result, numparams, param, objthis);
@@ -1915,7 +1915,7 @@ tjs_error TJS_INTF_METHOD
 		tjs_int numparams, tTJSVariant **param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1929,7 +1929,7 @@ tjs_error TJS_INTF_METHOD
 	tjs_uint32*hint, tTJSVariant *result, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return PropGetByNum(flag, idx, result, objthis);
@@ -1941,7 +1941,7 @@ tjs_error TJS_INTF_METHOD
 		tTJSVariant *result, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1956,7 +1956,7 @@ tjs_error TJS_INTF_METHOD
 		const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return PropSetByNum(flag, idx, param, objthis);
@@ -1968,7 +1968,7 @@ tjs_error TJS_INTF_METHOD
 		const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2001,7 +2001,7 @@ tjs_error TJS_INTF_METHOD
 		const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber((const tjs_char*)(*membername), idx))
 		return PropSetByNum(flag, idx, param, objthis);
@@ -2014,7 +2014,7 @@ tjs_error TJS_INTF_METHOD
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return DeleteMemberByNum(flag, idx, objthis);
@@ -2026,7 +2026,7 @@ tjs_error TJS_INTF_METHOD
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2045,7 +2045,7 @@ tjs_error TJS_INTF_METHOD
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return InvalidateByNum(flag, idx, objthis);
@@ -2057,7 +2057,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2072,7 +2072,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return IsValidByNum(flag, idx, objthis);
@@ -2084,7 +2084,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2100,7 +2100,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return CreateNewByNum(flag, idx, result, numparams, param, objthis);
@@ -2112,7 +2112,7 @@ tjs_error TJS_INTF_METHOD
 		tjs_int numparams, tTJSVariant **param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2127,7 +2127,7 @@ tjs_error TJS_INTF_METHOD
 		const tjs_char *classname, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return IsInstanceOfByNum(flag, idx, classname, objthis);
@@ -2139,7 +2139,7 @@ tjs_error TJS_INTF_METHOD
 		const tjs_char *classname, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2154,7 +2154,7 @@ tjs_error TJS_INTF_METHOD
 		tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) { ::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis); }
+	if (membername) { ::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis); }
 	tjs_int idx;
 	if(membername && IsNumber(membername, idx))
 		return OperationByNum(flag, idx, result, param, objthis);
@@ -2166,7 +2166,7 @@ tjs_error TJS_INTF_METHOD
 		tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this); if (objthis != this) ::krkr_exact_proof::Access(objthis);
+	::krkr_exact_proof::AccessFast(this); if (objthis != this) ::krkr_exact_proof::AccessFast(objthis);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 

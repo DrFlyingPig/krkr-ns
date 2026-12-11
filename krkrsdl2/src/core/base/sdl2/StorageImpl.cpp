@@ -38,6 +38,137 @@
 #include <unistd.h>
 #endif
 
+#ifdef __SWITCH__
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+namespace {
+struct LocalDirCacheEntry {
+	bool exists = false;
+	std::unordered_set<std::string> files;
+	std::unordered_set<std::string> unknown_type;
+};
+
+class LocalDirCache {
+	static constexpr size_t MaxDirs = 32;
+	std::mutex mutex_;
+	std::unordered_map<std::string, LocalDirCacheEntry> dirs_;
+
+	static std::string FoldAscii(const std::string &s) {
+		std::string out = s;
+		for (char &c : out) {
+			if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+		}
+		return out;
+	}
+
+	static bool SplitDirLeaf(const std::string &path, std::string &dir, std::string &leaf) {
+		if (path.empty()) return false;
+		size_t end = path.size();
+		while (end > 1 && path[end - 1] == '/') --end;
+		size_t slash = path.rfind('/', end - 1);
+		if (slash == std::string::npos) return false;
+		dir.assign(path, 0, slash == 0 ? 1 : slash);
+		leaf.assign(path, slash + 1, end - slash - 1);
+		return !leaf.empty();
+	}
+
+public:
+	bool CheckFileExists(const std::string &filename) {
+		std::string dir, leaf;
+		if (!SplitDirLeaf(filename, dir, leaf)) {
+			struct stat st;
+			return stat(filename.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+		}
+		const std::string dir_key = FoldAscii(dir);
+		const std::string leaf_key = FoldAscii(leaf);
+
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			auto it = dirs_.find(dir_key);
+			if (it != dirs_.end()) {
+				if (!it->second.exists) return false;
+				if (it->second.files.count(leaf_key) != 0) return true;
+				if (it->second.unknown_type.count(leaf_key) == 0) return false;
+			}
+		}
+
+		LocalDirCacheEntry entry;
+		DIR *d = opendir(dir.c_str());
+		if (d != nullptr) {
+			entry.exists = true;
+			while (struct dirent *de = readdir(d)) {
+				if (de->d_name[0] == '.' &&
+					(de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) {
+					continue;
+				}
+				if (de->d_type == DT_REG) {
+					entry.files.insert(FoldAscii(de->d_name));
+				} else if (de->d_type == DT_UNKNOWN) {
+					entry.unknown_type.insert(FoldAscii(de->d_name));
+				}
+			}
+			closedir(d);
+		}
+
+		bool needs_stat = false;
+		bool found_reg = false;
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			if (dirs_.size() >= MaxDirs && dirs_.find(dir_key) == dirs_.end()) {
+				dirs_.clear();
+			}
+			auto &stored = dirs_[dir_key];
+			stored = std::move(entry);
+			if (!stored.exists) return false;
+			if (stored.files.count(leaf_key) != 0) {
+				found_reg = true;
+			} else if (stored.unknown_type.count(leaf_key) != 0) {
+				needs_stat = true;
+			}
+		}
+		if (found_reg) return true;
+		if (!needs_stat) return false;
+
+		struct stat st;
+		const bool is_reg = (stat(filename.c_str(), &st) == 0 && S_ISREG(st.st_mode));
+		{
+			std::lock_guard<std::mutex> lock(mutex_);
+			auto it = dirs_.find(dir_key);
+			if (it != dirs_.end()) {
+				it->second.unknown_type.erase(leaf_key);
+				if (is_reg) it->second.files.insert(leaf_key);
+			}
+		}
+		return is_reg;
+	}
+
+	void InvalidatePath(const std::string &path) {
+		std::string dir, leaf;
+		std::lock_guard<std::mutex> lock(mutex_);
+		if (SplitDirLeaf(path, dir, leaf)) {
+			dirs_.erase(FoldAscii(dir));
+		}
+		dirs_.erase(FoldAscii(path));
+	}
+
+	void ClearAll() {
+		std::lock_guard<std::mutex> lock(mutex_);
+		dirs_.clear();
+	}
+};
+
+LocalDirCache &GetLocalDirCache() {
+	static LocalDirCache cache;
+	return cache;
+}
+} // namespace
+
+void TVPClearLocalDirCache() {
+	GetLocalDirCache().ClearAll();
+}
+#endif
+
 #if defined(__vita__)
 #include <psp2/io/devctl.h>
 #include <psp2/io/dirent.h>
@@ -760,6 +891,9 @@ bool TVPRemoveFile(const ttstr &name)
 		bool res = 0 == sceIoRemove(filename.c_str());
 #else
 		bool res = 0 == remove(filename.c_str());
+#ifdef __SWITCH__
+		GetLocalDirCache().InvalidatePath(filename);
+#endif
 #endif
 		if (res)
 		{
@@ -789,6 +923,9 @@ bool TVPRemoveFolder(const ttstr &name)
 		bool res = 0==sceIoRmdir(filename.c_str());
 #else
 		bool res = 0==rmdir(filename.c_str());
+#ifdef __SWITCH__
+		GetLocalDirCache().InvalidatePath(filename);
+#endif
 #endif
 		if (res)
 		{
@@ -858,12 +995,16 @@ bool TVPCheckExistentLocalFile(const ttstr &name)
 		SceIoStat st;
 		if( sceIoGetstat( filename.c_str(), &st) >= 0)
 			if( SCE_S_ISREG(st.st_mode) )
+				return true;
+#elif defined(__SWITCH__)
+		if( GetLocalDirCache().CheckFileExists(filename) )
+			return true;
 #else
 		struct stat st;
 		if( stat( filename.c_str(), &st) == 0)
 			if( S_ISREG(st.st_mode) )
-#endif
 				return true;
+#endif
 #if defined(__ANDROID__)
 		AAssetManager *asset_manager = AndroidAssetManager_Get_AssetManager();
 		// Skip the leading slash.
@@ -1025,6 +1166,9 @@ static bool _TVPCreateFolders(const ttstr &folder)
 		res = sceIoMkdir( filename.c_str(), 0777 );
 #else
 		res = mkdir( filename.c_str(), 0777 );
+#ifdef __SWITCH__
+		GetLocalDirCache().InvalidatePath(filename);
+#endif
 #endif
 		KRKRNS_LOG("[fs] media mkdir res=%d", res);
 	} else {
@@ -1081,6 +1225,9 @@ tTVPLocalFileStream::tTVPLocalFileStream(const ttstr &origname,
 
 retry:
 	io_handle = SDL_RWFromFile(filename.c_str(), mode);
+#ifdef __SWITCH__
+	if (access != TJS_BS_READ) GetLocalDirCache().InvalidatePath(filename);
+#endif
 	if(io_handle == nullptr)
 	{
 		if(trycount == 0 && access == TJS_BS_WRITE)

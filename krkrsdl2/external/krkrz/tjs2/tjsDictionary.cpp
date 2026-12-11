@@ -960,7 +960,7 @@ tjs_error TJS_INTF_METHOD
 		iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	tjs_error hr = inherited::FuncCall(flag, membername, hint, result, numparams,
 		param, objthis);
 //	if(hr == TJS_E_MEMBERNOTFOUND)
@@ -974,7 +974,7 @@ tjs_error TJS_INTF_METHOD
 		tTJSVariant *result, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	tjs_error hr;
 	hr = inherited::PropGet(flag, membername, hint, result, objthis);
 	if(hr == TJS_E_MEMBERNOTFOUND && !(flag & TJS_MEMBERMUSTEXIST))
@@ -992,7 +992,7 @@ tjs_error TJS_INTF_METHOD
 			iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	tjs_error hr = inherited::CreateNew(flag, membername, hint, result, numparams,
 		param, objthis);
 	if(hr == TJS_E_MEMBERNOTFOUND && !(flag & TJS_MEMBERMUSTEXIST))
@@ -1006,7 +1006,7 @@ tjs_error TJS_INTF_METHOD
 		tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	tjs_error hr = inherited::Operation(flag, membername, hint, result, param, objthis);
 	if(hr == TJS_E_MEMBERNOTFOUND && !(flag & TJS_MEMBERMUSTEXIST))
 	{

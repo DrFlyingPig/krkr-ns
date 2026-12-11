@@ -134,7 +134,7 @@ static void CacheSettingsTabs(tTVPScenarioCacheItem::tLine *lines, tjs_int count
 	ReplaceScenarioTag(*open, TJS_W("[eval exp='global.__krkrnsSettingsTabs.open()']"));
 	ReplaceScenarioTag(loadPage, TJS_W("[krkrnssettingsswitch]"));
 	ReplaceScenarioTag(*redraw, TJS_W("[eval exp='global.__krkrnsSettingsTabs.redraw()']"));
-	const auto *saveOnClose = TJS_W("[eval exp='global.__krkrnsSettingsTabs.close()'][syssave]");
+	const auto *saveOnClose = TJS_W("[eval exp='global.__krkrnsSettingsTabs.prepareResumeCopy()'][syssave]");
 	ReplaceScenarioTag(*game, saveOnClose);
 	ReplaceScenarioTag(*title, saveOnClose);
 	const auto *freePage = FindScenarioTag(lines, count, TJS_W("*return"), TJS_W("[syspage free page=back]"));

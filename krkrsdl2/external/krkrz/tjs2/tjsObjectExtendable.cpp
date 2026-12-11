@@ -16,7 +16,7 @@ tTJSExtendableObject::~tTJSExtendableObject() {
 	}
 }
 void tTJSExtendableObject::SetSuper( iTJSDispatch2* dsp ) {
-	::krkr_exact_proof::BeforeClassMutation(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this);
 	if( SuperClass ) {
 		SuperClass->Release();
 		SuperClass = NULL;

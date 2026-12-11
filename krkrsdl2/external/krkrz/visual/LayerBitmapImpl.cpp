@@ -573,6 +573,8 @@ void tTVPBitmap::ResetGPUStorageIdentity()
 	GPUViewExposed.store(false, std::memory_order_relaxed);
 	LoadedSource = {};
 	GPUWriteTracked.store(false, std::memory_order_relaxed);
+	GPUDirectTexture.store(0, std::memory_order_relaxed);
+	GPUDirectCPUStale.store(false, std::memory_order_relaxed);
 }
 
 krkrns::BitmapView tTVPBitmap::GetGPUView() const
@@ -720,6 +722,19 @@ void tTVPBitmap::SyncForCPURead() const
 		TVPThrowExceptionMessage(TJS_W("Cannot synchronize external GPU bitmap pixels for CPU access"));
 	if (LoadedSource && !LoadedSource.CPUBuffer())
 		TVPThrowExceptionMessage(TJS_W("Cannot restore immutable loaded bitmap pixels"));
+	if (const unsigned directTex = GPUDirectTexture.load(std::memory_order_acquire))
+	{
+		if (GPUDirectCPUStale.load(std::memory_order_acquire) && Bits && Is32bit())
+		{
+			auto* row0 = static_cast<std::uint8_t*>(Bits);
+			if (Height > 0) row0 += static_cast<std::size_t>(Height - 1) * PitchBytes;
+			if (krkrns::GetBitmapCompositor().ReadGPUDirectTexture(
+					directTex, true, row0, PitchStep, Width, Height))
+			{
+				GPUDirectCPUStale.store(false, std::memory_order_release);
+			}
+		}
+	}
 	// Most bitmaps remain CPU-owned sources for the renderer. Their reads
 	// need no renderer mutex or hash lookup, just like NX's software textures.
 	if (!GPUWriteTracked.load(std::memory_order_acquire)) return;
@@ -774,6 +789,11 @@ void tTVPBitmap::BeforeCPUWrite(bool exposeBuffer) const
 		return;
 	}
 	SyncForCPURead();
+	if (GPUDirectTexture.load(std::memory_order_acquire) != 0)
+	{
+		GPUDirectTexture.store(0, std::memory_order_release);
+		GPUDirectCPUStale.store(false, std::memory_order_release);
+	}
 	if (ExternalAuthority.HasFrame() && !ExternalAuthority.MaterializeAndDetach(ExternalDestination()))
 		TVPThrowExceptionMessage(TJS_W("Cannot detach external GPU bitmap pixels for CPU write"));
 	if (LoadedSource)

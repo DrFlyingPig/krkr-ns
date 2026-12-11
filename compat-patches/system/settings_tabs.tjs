@@ -170,11 +170,46 @@ class KrkrNSSettingsBuild {
 }
 
 class KrkrNSSettingsTabs {
-    var active, window, inputSerial;
+    var active, window, inputSerial, resizeSerial;
     var inactive = [];
+    var maxInactive = 10;
+    var disposalQueue = [], disposalTrigger;
     var atlasTimer, atlasIndex;
     var pending, buildTrigger, slicesEnabled = true;
     var resumeTarget, resumeAssign;
+
+    function stopDisposalTrigger() {
+        if (disposalTrigger !== void) {
+            invalidate disposalTrigger;
+            disposalTrigger = void;
+        }
+    }
+
+    function pumpDisposal() {
+        if (disposalQueue.count == 0) {
+            stopDisposalTrigger();
+            return;
+        }
+        var layer = disposalQueue[0];
+        disposalQueue.erase(0);
+        if (isvalid layer) invalidate layer;
+        if (disposalQueue.count > 0 && disposalTrigger !== void)
+            disposalTrigger.trigger();
+        else
+            stopDisposalTrigger();
+    }
+
+    function deferInvalidateLayer(layer) {
+        if (layer === void || !(isvalid layer)) return;
+        layer.visible = false;
+        layer.setCompLayer(null);
+        disposalQueue.push(layer);
+        if (disposalTrigger === void) {
+            disposalTrigger = new AsyncTrigger(this, "pumpDisposal");
+            disposalTrigger.mode = atmAtIdle;
+        }
+        disposalTrigger.trigger();
+    }
 
     function restoreResumeCopy() {
         if (resumeTarget !== void && isvalid resumeTarget)
@@ -208,6 +243,19 @@ class KrkrNSSettingsTabs {
         close();
         if (Current.layerName !== "message1") return;
         prepareMessageCopy(1);
+    }
+
+    function prepareOpenCopy(index) {
+        var source = kag.back.messages[index];
+        var target = kag.fore.messages[index];
+        if (!(isvalid source) || !(isvalid target) || target.comp !== source ||
+            source.numLinks <= 0 || typeof(source.links) != "Object" ||
+            typeof(target.assignComp) != "Object") return;
+        if (typeof(kag.allActions) == "Object" && kag.allActions !== null &&
+            kag.allActions[string(target)] !== void) return;
+        resumeTarget = target;
+        resumeAssign = target.assignComp;
+        target.assignComp = assignResumeComp incontextof this;
     }
 
     function prepareMessageCopy(index) {
@@ -246,6 +294,7 @@ class KrkrNSSettingsTabs {
                 job.shown.setSelProcessLock(0);
                 job.shown.unlockMotion();
                 inputSerial = window.__krkrnsInputSerial;
+                resizeSerial = window.__krkrnsResizeSerial;
             }
         }
         if (isvalid job.front) invalidate job.front;
@@ -253,6 +302,11 @@ class KrkrNSSettingsTabs {
     }
 
     function publishBuild(job, result) {
+        while (inactive.count >= maxInactive) {
+            var evicted = inactive[0];
+            inactive.erase(0);
+            deferInvalidateLayer(evicted.layer);
+        }
         inactive.push(active);
         job.shown.visible = false;
         job.shown.setCompLayer(null);
@@ -260,6 +314,7 @@ class KrkrNSSettingsTabs {
         window.reorderLayers(0, 1);
         kag.__krkrnsLoadSettingsLayout(job.build.finishHooks, void);
         inputSerial = window.__krkrnsInputSerial;
+        resizeSerial = window.__krkrnsResizeSerial;
     }
 
     function pumpBuild() {
@@ -357,8 +412,7 @@ class KrkrNSSettingsTabs {
 
     function discardInactive() {
         for (var i = 0; i < inactive.count; i++) {
-            var layer = inactive[i].layer;
-            if (isvalid layer) invalidate layer;
+            deferInvalidateLayer(inactive[i].layer);
         }
         inactive.clear();
     }
@@ -401,6 +455,7 @@ class KrkrNSSettingsTabs {
             Debug.message("[settings-layout] reused page=" + record.page);
         }
         inputSerial = window.__krkrnsInputSerial;
+        resizeSerial = window.__krkrnsResizeSerial;
         return status;
     }
 
@@ -412,6 +467,7 @@ class KrkrNSSettingsTabs {
         }
         var status = loadPage("back", active);
         if (window === kag) {
+            prepareOpenCopy(1);
             atlasIndex = 0;
             atlasTimer = new Timer(this, "warmNextAtlas");
             atlasTimer.interval = 48;
@@ -431,6 +487,7 @@ class KrkrNSSettingsTabs {
     }
 
     function switchPage() {
+        restoreResumeCopy();
         if (window !== kag || Current.layerName !== "message1") {
             close();
             loadPage("fore", void);
@@ -439,10 +496,11 @@ class KrkrNSSettingsTabs {
 
         var page = Current.page;
         var shown = window.fore.messages[1];
-        // The tab press is one input. Any preceding control input or resize
-        // makes the previous pages ineligible for reuse.
+        // A resize invalidates parked tab layouts. Control inputs do not, because
+        // loadPage() still runs onUiload, onUiloaded, and Current.action("update")
+        // to refresh control states on any reused tab.
         if (active === void || active.layer !== shown || active.result === void ||
-            page === active.page || window.__krkrnsInputSerial !== inputSerial + 1 ||
+            page === active.page || window.__krkrnsResizeSerial !== resizeSerial ||
             typeof(window.MessageLayer) == "undefined") {
             redraw();
             return 0;
@@ -455,17 +513,18 @@ class KrkrNSSettingsTabs {
             inactive.erase(i);
             break;
         }
-        if (inactive.count == 2) {
-            invalidate inactive[0].layer;
-            inactive.erase(0);
-        }
         if (next === void) {
+            while (inactive.count >= maxInactive) {
+                var evicted = inactive[0];
+                inactive.erase(0);
+                deferInvalidateLayer(evicted.layer);
+            }
             // Match the class selected by KAGWindow.allocateMessageLayers.
             var layerClass = window.MessageLayer;
             var fresh = new layerClass(window, shown.parent, shown.name, 1, true);
             fresh.clear();
-            if (slicesEnabled && (Current.storage === "option_4text" ||
-                Current.storage === "option_5sound1" || Current.storage === "option_8keyboard1")) {
+            if (slicesEnabled && typeof(Current.storage) == "String" &&
+                Current.storage.indexOf("option_") == 0) {
                 var status = startBuild(page, shown, fresh);
                 if (status !== 1) return status;
                 invalidate fresh;

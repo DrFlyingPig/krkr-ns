@@ -71,6 +71,7 @@ private:
 	mutable std::atomic<bool> GPUWriteTracked{false};
 	// Non-zero while an external GPU texture holds this bitmap's pixels.
 	mutable std::atomic<unsigned> GPUDirectTexture{0};
+	mutable std::atomic<bool> GPUDirectCPUStale{false};
 	mutable krkrns::ExternalBitmapAuthority ExternalAuthority;
 	// Opt-in immutable source views. Initialization must happen before this
 	// bitmap is made available to other threads or any raw view has escaped.
@@ -149,6 +150,7 @@ public:
 	{
 		if (ExternalViewRevision && texture) return; // separate ownership protocols
 		GPUDirectTexture.store(texture, std::memory_order_release);
+		GPUDirectCPUStale.store(texture != 0, std::memory_order_release);
 	}
 	unsigned GetGPUDirectTexture() const
 	{
@@ -157,7 +159,12 @@ public:
 	// The registered texture is re-rendered every frame, so the generation the
 	// compositor keys its texture cache on has to advance with it even though no
 	// CPU row is ever written.
-	void BumpGPUDirectVersion() const { ++CPUVersion; }
+	void BumpGPUDirectVersion() const
+	{
+		++CPUVersion;
+		if (GPUDirectTexture.load(std::memory_order_acquire) != 0)
+			GPUDirectCPUStale.store(true, std::memory_order_release);
+	}
 #endif
 
 	tjs_int GetPitch() const { return PitchStep; }

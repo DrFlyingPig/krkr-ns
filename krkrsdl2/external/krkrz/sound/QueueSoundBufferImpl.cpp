@@ -31,6 +31,9 @@
 #include "SoundDecodeThread.h"
 #include <algorithm>
 #include "SoundSamples.h"
+#ifdef __SWITCH__
+#include "wumultitrack/WuMultiTrack.h"
+#endif
 
 //---------------------------------------------------------------------------
 // static function for TJS WaveSoundBuffer class
@@ -631,8 +634,15 @@ void tTJSNI_QueueSoundBuffer::Open(const ttstr & storagename) {
 		delete [] buffer;
 	}
 
-	// set status to stop
+	// The script sees an opened buffer only after its format and labels exist.
+#ifdef __SWITCH__
+	const auto multiTrack = TVPGetWuMultiTrackState(Decoder);
+#endif
 	SetStatus(ssStop);
+#ifdef __SWITCH__
+	if(multiTrack && multiTrack == TVPGetWuMultiTrackState(Decoder))
+		TVPNotifyWuMultiTrackOpened(multiTrack);
+#endif
 }
 //---------------------------------------------------------------------------
 void tTJSNI_QueueSoundBuffer::ReleasePlayedSamples( tTVPSoundSamplesBuffer* buffer, bool continued ) {

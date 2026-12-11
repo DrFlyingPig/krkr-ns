@@ -6106,13 +6106,23 @@ bool tTJSNI_BaseLayer::CanDrawDirectGPU(const tTVPRect &r, bool visiblecheck,
 	if(InTransition)
 	{
 		// A with-children transition pins a private layer cache for its entire
-		// lifetime. Its existing CPU transition can produce one bitmap for the
-		// GPU canvas while sibling layers remain in the direct traversal.
-		// Other transitions and callers unable to track this case keep the
-		// original whole-scene fallback.
-		if(!transitions || !TransWithChildren || !DivisibleTransHandler ||
-			!GetCacheEnabled() || DisplayType == ltBinder)
+		// lifetime, and a leaf without-children transition blends its own
+		// MainImage (and optional TransSrc->MainImage) via DivisibleTransHandler.
+		// Both can produce one bitmap for the GPU canvas while sibling layers
+		// (including GPU-direct E-mote textures) remain in the direct traversal.
+		if(!transitions || !DivisibleTransHandler || DisplayType == ltBinder)
 			return reject("transition");
+		if(TransWithChildren)
+		{
+			if(!GetCacheEnabled())
+				return reject("transition");
+		}
+		else
+		{
+			if(GetVisibleChildrenCount() != 0 || !MainImage || !MainImage->Is32BPP() ||
+				(TransSrc && (!TransSrc->MainImage || !TransSrc->MainImage->Is32BPP())))
+				return reject("transition");
+		}
 		++*transitions;
 		++nodes;
 		return true;
@@ -6170,6 +6180,35 @@ bool tTJSNI_BaseLayer::BuildDirectGPUScene(std::vector<krkrns::SceneGroup> &grou
 		};
 		if(!dynamic_cast<const tTVPRepeatableDivisibleTransHandler *>(DivisibleTransHandler))
 			return reject("scene-transition-handler");
+		if(!TransWithChildren)
+		{
+			if(GetVisibleChildrenCount() != 0 || !MainImage || !MainImage->Is32BPP() ||
+				(TransSrc && (!TransSrc->MainImage || !TransSrc->MainImage->Is32BPP())))
+				return reject("scene-transition-source");
+			tTVPRect local(rect);
+			ParentRectToChildRect(local);
+			local.add_offsets(-ImageLeft, -ImageTop);
+			if(local.is_empty()) return true;
+			if(local.left < 0 || local.top < 0 ||
+				local.right > static_cast<tjs_int>(MainImage->GetWidth()) ||
+				local.bottom > static_cast<tjs_int>(MainImage->GetHeight()))
+				return reject("scene-transition-bounds");
+			if(TransSrc && (local.right > static_cast<tjs_int>(TransSrc->MainImage->GetWidth()) ||
+				local.bottom > static_cast<tjs_int>(TransSrc->MainImage->GetHeight())))
+				return reject("scene-transition-bounds");
+			transitionFrames.emplace_back(local.get_width(), local.get_height(), 32);
+			DoDivisibleTransition(&transitionFrames.back(), 0, 0, local);
+			krkrns::SceneDraw draw{};
+			draw.kind = krkrns::SceneDrawKind::Bitmap;
+			draw.bitmap = transitionFrames.back().GetBitmap()->GetGPUView();
+			draw.source = SDL_Rect{0, 0, local.get_width(), local.get_height()};
+			draw.destination = SDL_Rect{destination.left, destination.top,
+				destination.get_width(), destination.get_height()};
+			draw.blend = blend;
+			draw.opacity = Opacity;
+			groups[target].draws.push_back(std::move(draw));
+			return true;
+		}
 		// Complete() can return a leaf's full image directly, leaving its
 		// unused cache dirty. That image is already a valid transition input.
 		auto *image = GetCompleteMainImage();

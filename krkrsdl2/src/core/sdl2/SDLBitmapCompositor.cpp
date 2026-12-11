@@ -34,10 +34,12 @@ bool FlipUploadEnabled() noexcept
     return SDL_GetHintBoolean("KRKRNS_TEST_FLIP_UPLOAD", SDL_TRUE) == SDL_TRUE;
 #elif defined(__SWITCH__) && !defined(KRKRNS_BITMAP_GPU_TEST_BUDGET)
     static const bool enabled = [] {
-        std::FILE* marker = std::fopen(KRKRNS_BASE_A "/gpu-flip-upload.txt", "rb");
-        if (!marker) return false;
-        std::fclose(marker);
-        KRKRNS_LOG("[gpu] experimental bottom-up source upload enabled");
+        if (std::FILE* marker = std::fopen(KRKRNS_BASE_A "/gpu-flip-upload-off.txt", "rb")) {
+            std::fclose(marker);
+            KRKRNS_LOG("[gpu] bottom-up source upload disabled via gpu-flip-upload-off.txt");
+            return false;
+        }
+        KRKRNS_LOG("[gpu] bottom-up source upload enabled");
         return true;
     }();
     return enabled;
@@ -265,9 +267,10 @@ struct RendererEpoch
     std::uint64_t poolBytes = 0;
 };
 
-// Bounded so the recycled set cannot crowd live layers out of the texture
-// budget: the largest observed layer shapes are ~11 MiB each.
-constexpr std::size_t TexturePoolMaxEntries = 6;
+// Bounded by bytes so the recycled set cannot crowd live layers out of the
+// texture budget, while keeping enough entries to recycle small UI button and
+// slot textures across page switches (Settings, Save/Load, Backlog).
+constexpr std::size_t TexturePoolMaxEntries = 64;
 constexpr std::uint64_t TexturePoolMaxBytes = 64ull * 1024 * 1024;
 
 SDL_Texture* TakePooledTexture(RendererEpoch& epoch, int width, int height, bool opaque)
@@ -522,6 +525,8 @@ struct GLTextureCopier
     typedef void (*FramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
     typedef unsigned (*CheckFramebufferStatus)(unsigned);
     typedef void (*CopyTexSubImage2D)(unsigned, int, int, int, int, int, int, int);
+    typedef void (*PixelStorei)(unsigned, int);
+    typedef void (*ReadPixels)(int, int, int, int, unsigned, unsigned, void*);
     typedef void (*GetIntegerv)(unsigned, int*);
     typedef unsigned (*GetError)();
 
@@ -531,6 +536,9 @@ struct GLTextureCopier
     static constexpr unsigned kFramebufferComplete = 0x8CD5;
     static constexpr unsigned kFramebufferBinding = 0x8CA6;
     static constexpr unsigned kTextureBinding2D = 0x8069;
+    static constexpr unsigned kPackAlignment = 0x0D05;
+    static constexpr unsigned kRgba = 0x1908;
+    static constexpr unsigned kUnsignedByte = 0x1401;
 
     GenFramebuffers genFramebuffers = nullptr;
     DeleteFramebuffers deleteFramebuffers = nullptr;
@@ -538,6 +546,8 @@ struct GLTextureCopier
     FramebufferTexture2D framebufferTexture2D = nullptr;
     CheckFramebufferStatus checkFramebufferStatus = nullptr;
     CopyTexSubImage2D copyTexSubImage2D = nullptr;
+    PixelStorei pixelStorei = nullptr;
+    ReadPixels readPixels = nullptr;
     GetIntegerv getIntegerv = nullptr;
     GetError getError = nullptr;
     unsigned framebuffer = 0;
@@ -549,17 +559,21 @@ struct GLTextureCopier
     bool Ready()
     {
         if (copyTexSubImage2D && genFramebuffers && deleteFramebuffers && bindFramebuffer &&
-            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError) return true;
+            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError &&
+            pixelStorei && readPixels) return true;
         genFramebuffers = Load<GenFramebuffers>("glGenFramebuffers");
         deleteFramebuffers = Load<DeleteFramebuffers>("glDeleteFramebuffers");
         bindFramebuffer = Load<BindFramebuffer>("glBindFramebuffer");
         framebufferTexture2D = Load<FramebufferTexture2D>("glFramebufferTexture2D");
         checkFramebufferStatus = Load<CheckFramebufferStatus>("glCheckFramebufferStatus");
         copyTexSubImage2D = Load<CopyTexSubImage2D>("glCopyTexSubImage2D");
+        pixelStorei = Load<PixelStorei>("glPixelStorei");
+        readPixels = Load<ReadPixels>("glReadPixels");
         getIntegerv = Load<GetIntegerv>("glGetIntegerv");
         getError = Load<GetError>("glGetError");
         return copyTexSubImage2D && genFramebuffers && deleteFramebuffers && bindFramebuffer &&
-            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError;
+            framebufferTexture2D && checkFramebufferStatus && getIntegerv && getError &&
+            pixelStorei && readPixels;
     }
     void Release()
     {
@@ -601,6 +615,47 @@ struct GLTextureCopier
         SDL_GL_UnbindTexture(destination);
         bindFramebuffer(kFramebuffer, unsigned(previous));
         return good;
+    }
+    bool ReadBGRA(unsigned source, bool flipped, std::uint8_t* row0, std::ptrdiff_t pitch,
+                  int width, int height, std::vector<std::uint8_t>& scratch, int readTile)
+    {
+        if (!source || !row0 || width <= 0 || height <= 0 || readTile <= 0) return false;
+        if (!Ready()) return false;
+        while (getError() != 0) {}
+        if (!framebuffer) genFramebuffers(1, &framebuffer);
+        if (!framebuffer) return false;
+        int previousFbo = 0;
+        int previousPack = 4;
+        getIntegerv(kFramebufferBinding, &previousFbo);
+        getIntegerv(kPackAlignment, &previousPack);
+        bindFramebuffer(kFramebuffer, framebuffer);
+        if (attachedTexture != source) {
+            framebufferTexture2D(kFramebuffer, kColorAttachment0, kTexture2D, source, 0);
+            attachedTexture = source;
+        }
+        const bool complete = checkFramebufferStatus(kFramebuffer) == kFramebufferComplete;
+        if (!complete) {
+            bindFramebuffer(kFramebuffer, unsigned(previousFbo));
+            return false;
+        }
+        pixelStorei(kPackAlignment, 1);
+        scratch.resize(std::size_t(readTile) * std::size_t(readTile) * 4u);
+        for (int ty = 0; ty < height; ty += readTile) {
+            const int th = (std::min)(readTile, height - ty);
+            for (int tx = 0; tx < width; tx += readTile) {
+                const int tw = (std::min)(readTile, width - tx);
+                readPixels(tx, ty, tw, th, kRgba, kUnsignedByte, scratch.data());
+                const std::size_t rowBytes = std::size_t(tw) * 4u;
+                for (int r = 0; r < th; ++r) {
+                    const int logicalY = flipped ? (height - 1 - (ty + r)) : (ty + r);
+                    std::memcpy(row0 + std::ptrdiff_t(logicalY) * pitch + std::ptrdiff_t(tx) * 4,
+                                scratch.data() + std::size_t(r) * rowBytes, rowBytes);
+                }
+            }
+        }
+        pixelStorei(kPackAlignment, previousPack);
+        bindFramebuffer(kFramebuffer, unsigned(previousFbo));
+        return getError() == 0;
     }
 };
 
@@ -1128,7 +1183,12 @@ struct SDLBitmapCompositor::Impl
                 auto view = entry.view;
                 view.row0 = asset->Row0(pixels);
                 auto texture = Create(view, false, false, &entry);
-                if (!texture || !Upload(texture, view)) return {};
+#if defined(__SWITCH__) || defined(KRKRNS_GPU_FLIP_UPLOAD_TEST)
+                const bool flipAsset = FlipUploadEnabled();
+#else
+                constexpr bool flipAsset = false;
+#endif
+                if (!texture || !Upload(texture, view, flipAsset)) return {};
                 asset->texture = texture;
                 entry.rgba = texture;
                 entry.rgbaValid = true; entry.rgbaVersion = entry.view.version;
@@ -1491,7 +1551,7 @@ LoadedBitmapSource SDLBitmapCompositor::CreateLoadedSource(const BitmapView& vie
             std::lock_guard<std::mutex> lock(impl_->mutex);
             auto* entry = impl_->Get(view);
             if (!entry || entry->opaqueTarget || entry->cpuStale) return {};
-            auto texture = impl_->Source(*entry, false, false);
+            auto texture = impl_->Source(*entry, false, true);
             if (!texture) return {};
             asset->texture = std::move(texture);
             entry->loaded = asset;
@@ -2208,6 +2268,33 @@ bool SDLBitmapCompositor::ReadFrame(const ResidentFrame& frame, SDL_Surface* sur
             ~Unlock() { if (locked) SDL_UnlockSurface(surface); } } unlock{surface, locked};
         return impl_->Read(frame.state_, static_cast<std::uint8_t*>(surface->pixels),
             surface->pitch, surface->format->format);
+    } catch (...) { return false; }
+}
+
+bool SDLBitmapCompositor::ReadGPUDirectTexture(unsigned glTexture, bool flipped,
+                                               std::uint8_t* row0, std::ptrdiff_t pitch,
+                                               int width, int height)
+{
+    std::lock_guard<std::recursive_mutex> lifetimeLock(mutex_);
+    if (!impl_ || !impl_->Owner() || !glTexture || !row0 || width <= 0 || height <= 0)
+        return false;
+    try {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->EndTarget();
+        SDL_RenderFlush(impl_->renderer);
+        KrkrNSPerfScope perf(KrkrNSPerfOp::GpuCanvasReadback,
+            std::uint64_t(width) * std::uint64_t(height) * 4u);
+        GLTextureCopier reader;
+        const bool ok = reader.ReadBGRA(glTexture, flipped, row0, pitch, width, height,
+                                        impl_->scratch, ReadTile);
+        reader.Release();
+        static unsigned syncCalls = 0;
+        ++syncCalls;
+        if (syncCalls <= 8 || (syncCalls % 60) == 0 || !ok) {
+            KRKRNS_LOG("[gpu] emote direct lazy cpu sync #%u tex=%u %dx%d ok=%d",
+                       syncCalls, glTexture, width, height, ok ? 1 : 0);
+        }
+        return ok;
     } catch (...) { return false; }
 }
 

@@ -217,13 +217,28 @@ option(KRKRNS_CROSSFADE_NEON "Use the native Switch crossfade loops" ON)
 option(KRKRNS_GAME_LOG_BATCH "Batch ordinary Switch engine log writes" ON)
 option(KRKRNS_INTERPOLATION_NEON "Use native Switch bilinear copy loops" ON)
 option(KRKRNS_ALPHA_HOT_NEON "Use native Switch opacity and destination-alpha loops" ON)
-option(KRKRNS_EMOTE_RESIDENT_READBACK "Keep E-mote frames on GPU and read back changed pixel tiles" ON)
 option(KRKRNS_RETAIN_AUTOPATH_INDEX "Reuse resource indices across compaction after validating loose folders" ON)
 if(NINTENDO_SWITCH)
     if(NOT KRKRNS_ALPHA_NEON)
         set_property(SOURCE external/krkrz/visual/gl/blend_function_sse2.cpp APPEND
             PROPERTY COMPILE_DEFINITIONS KRKRNS_ALPHA_LEGACY)
     endif()
+    # Compile the TJS2 VM, object/variant dispatch, and hot layer/font paths at
+    # -O3 even in RelWithDebInfo so UI script loops and text measurement get full
+    # inlining, vectorization, and jump-table optimization on Cortex-A57.
+    set_property(SOURCE
+        external/krkrz/tjs2/tjsInterCodeExec.cpp
+        external/krkrz/tjs2/tjsObject.cpp
+        external/krkrz/tjs2/tjsVariant.cpp
+        external/krkrz/tjs2/tjsVariantString.cpp
+        external/krkrz/tjs2/tjsString.cpp
+        external/krkrz/tjs2/tjsArray.cpp
+        external/krkrz/tjs2/tjsDictionary.cpp
+        external/krkrz/visual/LayerIntf.cpp
+        external/krkrz/visual/LayerBitmapImpl.cpp
+        external/krkrz/visual/FreeType.cpp
+        external/krkrz/visual/FreeTypeFontRasterizer.cpp
+        APPEND PROPERTY COMPILE_OPTIONS -O3)
 endif()
 if(NINTENDO_SWITCH AND KRKRNS_GAME_LOG_BATCH)
     set_property(SOURCE external/krkrz/utils/DebugIntf.cpp
@@ -246,12 +261,6 @@ if(NINTENDO_SWITCH AND KRKRNS_RETAIN_AUTOPATH_INDEX)
     set_property(SOURCE external/krkrz/base/StorageIntf.cpp APPEND
         PROPERTY COMPILE_DEFINITIONS KRKRNS_RETAIN_AUTOPATH_INDEX)
 endif()
-if(NINTENDO_SWITCH AND KRKRNS_EMOTE_RESIDENT_READBACK)
-    set_property(SOURCE src/plugins/emoteplayer/EmoteGLRenderBackend.cpp
-        src/plugins/emoteplayer/emoteplayerclass.cpp APPEND
-        PROPERTY COMPILE_DEFINITIONS KRKRNS_EMOTE_RESIDENT_READBACK)
-endif()
-
 if(${CMAKE_SYSTEM_NAME} STREQUAL "Emscripten")
 list(APPEND KRKRSDL2COMMON_SRC src/plugins/kremscripten.cpp)
 endif()
@@ -705,14 +714,19 @@ src/plugins/alphamovie/AlphaMovie.cpp
 src/plugins/alphamovie/AmvMovie.cpp
 src/plugins/alphamovie/AmvCodec.cpp
 src/plugins/ncbind/ncbind.cpp
-src/plugins/emoteplayer/BinaryAccessor.cpp
-src/plugins/emoteplayer/emotefile.cpp
-src/plugins/emoteplayer/emoterunner.cpp
-src/plugins/emoteplayer/emoteplayerclass.cpp
-src/plugins/emoteplayer/emoteplayer.cpp
-src/plugins/emoteplayer/EmoteSWRenderBackend.cpp
-src/plugins/emoteplayer/EmoteGLRenderBackend.cpp
-src/plugins/emoteplayer/TVPCompositor.cpp
+src/plugins/waveeffects/WaveEffect.cpp
+src/plugins/waveeffects/WaveBasicEffects.cpp
+src/plugins/waveeffects/WaveTypicalDsp.cpp
+src/plugins/wumultitrack/WuMultiTrack.cpp
+)
+# Switch always uses the native runtime. The previous player sources are archival.
+file(GLOB_RECURSE KRKRNS_NATIVE_EMOTE_SRC CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/format/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/core/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/gpu/*.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/host/*.cpp)
+list(APPEND KRKRSDL2COMMON_SRC ${KRKRNS_NATIVE_EMOTE_SRC})
+list(APPEND KRKRSDL2COMMON_SRC
 src/core/sound/sdl2/VorbisWaveDecoder.cpp
 src/core/sound/sdl2/FFWaveDecoder.cpp
 )
@@ -737,8 +751,9 @@ src/plugins/varfile
 src/plugins/savestruct
 src/plugins/alphamovie
 src/plugins/ncbind
-src/plugins/emoteplayer
 external/krkrz/external/glm
+../emote-native/replacement/emoteplayer/include
+../emote-native/replacement/emoteplayer/src
 )
 list(APPEND KRKRSDL2_DEFINITIONS
 	KRKRSDL2_ENABLE_PSBFILE
@@ -751,6 +766,7 @@ list(APPEND KRKRSDL2_DEFINITIONS
 	TVP_FFMPEG_DECODER_IMPLEMENT
 	TVP_IMAGE_ENABLE_WEBP
 	USE_OBSOLETE_FUNCTIONS
+	KRKRNS_EMOTE_ENGINE_HOST=1
 )
 
 # KRKR-ns patch: pkg_check_modules drops the -L dirs after resolving
@@ -765,6 +781,7 @@ list(APPEND KRKRSDL2_LIBS
 	PkgConfig::VORBIS_STACK
 	PkgConfig::SWITCH_PNG
 	webp
+	GLESv2
 )
 
 # Phase 4: static FFmpeg (minimal build, WA2-ns toolchain) for the movie

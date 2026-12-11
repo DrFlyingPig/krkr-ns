@@ -113,6 +113,7 @@ var games = new Array(), gameAliases = %[];
 // metadata; original game images are inspected only in the explicit picker.
 var artworkChoices = Storages.getGameArtworkChoices();
 var artworkScratch = null, previewBackdrop = null, uiArtworkLoads = 0;
+var previewLoader = null, previewLoadActive = null, previewLoadPending = null, previewLoadGen = 0;
 var selectedFolder = -1, selectedFile = -1, listTop = 0, dialogTop = 0;
 var VISIBLE_ROWS = 6, GAMES_PER_PAGE = 10, DIALOG_ROWS = 5;
 var RAIL_VIEW = %[x:GAME_ROW.x, y:GAME_ROW.y, w:GAME_ROW.w, h:VISIBLE_ROWS * GAME_ROW.step];
@@ -258,9 +259,15 @@ function buildLauncherArt() {
 // Release every launcher surface that has a lazy rebuild path.  Called right
 // before the game's own boot, which is where the memory is needed.
 function releaseLauncherArt() {
+    previewLoadGen++;
+    previewLoadPending = null;
+    cancelPrefetch();
     resetUICache();
     previewBackdrop = null;
     launcherGlyphs = null;
+    if (previewLoader != null && !previewLoader.loading) {
+        try { previewLoader.setSize(1, 1); } catch (e) { }
+    }
     if (logoLayer != null) { invalidate logoLayer; logoLayer = null; }
     if (featurePanel != null) { invalidate featurePanel; featurePanel = null; }
 }
@@ -297,7 +304,9 @@ for (var i = 0; i < homeControls.count; i++) {
 // Default items do not allocate an extra preview or avatar surface. Cache hits
 // change layer visibility/position only, so neither fonts nor game files are
 // consulted while moving through an already displayed library page.
-var UI_CACHE_LIMIT = 8, uiLayerCache = new Array(), uiActiveEntry = null;
+// Two pages of rows stay resident (the neighbour page is prefetched), so a
+// page step finds its rows already painted; the spares keep previews alive.
+var UI_CACHE_LIMIT = 20, uiLayerCache = new Array(), uiActiveEntry = null;
 var uiCacheClock = 0, uiCachePaints = 0, uiCacheEvictions = 0, uiCacheGeneration = 0;
 var artworkGrid = new Array(), artworkGridKeys = ["", "", "", "", "", ""];
 var artworkGridReady = [false, false, false, false, false, false];
@@ -463,6 +472,7 @@ function selectFolder(index) {
     if (games.count == 0) return;
     if (index < 0) index = games.count - 1;
     if (index >= games.count) index = 0;
+    cancelPrefetch();
     selectedFolder = index;
     loadSelectedFiles();
     statusText = "";
@@ -613,10 +623,10 @@ function roundImageCorners(layer, width, height, radius, topOnly = false) {
         }
     }
 }
-function paintPreviewBackdrop(layer, width, height, dx, dy, dw, dh, sw, sh) {
+function paintPreviewBackdropFromBitmap(layer, bmp, width, height, dx, dy, dw, dh, sw, sh) {
     // A small color field extends the picture's edges into the space around it.
     // Keep it in the same cached surface as the sharp artwork.
-    var columns = 16, rows = 10;
+    var columns = 8, rows = 5;
     if (previewBackdrop == null) {
         previewBackdrop = new Bitmap();
         previewBackdrop.setSize(columns, rows);
@@ -627,35 +637,25 @@ function paintPreviewBackdrop(layer, width, height, dx, dy, dw, dh, sw, sh) {
             var v = ((row + 0.5) * height / rows - dy) / dh;
             var centerU = Math.max(0.06, Math.min(0.94, u));
             var centerV = Math.max(0.06, Math.min(0.94, v));
-            var red = 0, green = 0, blue = 0, weight = 0;
-            for (var tap = 0; tap < 4; tap++) {
-                var x = Math.round((centerU + (tap % 2 - 0.5) * 0.08) * (sw - 1));
-                var y = Math.round((centerV + ((tap \ 2) - 0.5) * 0.08) * (sh - 1));
-                var color = artworkScratch.getPixel(x, y), alpha = artworkScratch.getMaskPixel(x, y) / 255;
-                red += ((color >> 16) & 255) * alpha;
-                green += ((color >> 8) & 255) * alpha;
-                blue += (color & 255) * alpha;
-                weight += alpha;
-            }
+            var x = Math.round(centerU * (sw - 1));
+            var y = Math.round(centerV * (sh - 1));
+            var color = bmp.getPixel(x, y), alpha = bmp.getMaskPixel(x, y) / 255;
             var exposure = Math.max(Math.abs(u - 0.5), Math.abs(v - 0.5)) - 0.5;
             var strength = 0.88 - Math.min(0.38, Math.max(0, exposure) * 1.5);
-            var neutral = 1 - strength * weight / 4;
-            var r = Math.round(red * strength / 4 + 59 * neutral);
-            var g = Math.round(green * strength / 4 + 56 * neutral);
-            var b = Math.round(blue * strength / 4 + 75 * neutral);
+            var neutral = 1 - strength * alpha;
+            var r = Math.round(((color >> 16) & 255) * alpha * strength + 59 * neutral);
+            var g = Math.round(((color >> 8) & 255) * alpha * strength + 56 * neutral);
+            var b = Math.round((color & 255) * alpha * strength + 75 * neutral);
             previewBackdrop.setPixel(column, row, (r << 16) | (g << 8) | b);
             previewBackdrop.setMaskPixel(column, row, 255);
         }
     }
     layer.stretchCopy(0, 0, width, height, previewBackdrop, 0, 0, columns, rows, stFastLinear);
 }
-function loadUIThumbnail(layer, path, width, height, radius, contain = false) {
-    // Draw the preprocessed thumbnails and the bundled logo at canvas size.
+function renderUIThumbnailFromBitmap(layer, bmp, width, height, radius, contain = false) {
     width = pixels(width); height = pixels(height); radius = pixels(radius);
     try {
-        if (artworkScratch == null) artworkScratch = new Bitmap();
-        artworkScratch.load(path);
-        var sw = artworkScratch.width, sh = artworkScratch.height, sx = 0, sy = 0;
+        var sw = bmp.width, sh = bmp.height, sx = 0, sy = 0;
         if (sw <= 0 || sh <= 0) throw new Exception("图片尺寸无效");
         var dx = 0, dy = 0, dw = width, dh = height;
         if (contain) {
@@ -670,16 +670,29 @@ function loadUIThumbnail(layer, path, width, height, radius, contain = false) {
         }
         clearLayer(layer);
         if (contain && (dw < width || dh < height)) {
-            paintPreviewBackdrop(layer, width, height, dx, dy, dw, dh, sw, sh);
-            layer.operateStretch(dx, dy, dw, dh, artworkScratch, 0, 0, sw, sh, omAlpha, 255, stLinear);
+            paintPreviewBackdropFromBitmap(layer, bmp, width, height, dx, dy, dw, dh, sw, sh);
+            layer.operateStretch(dx, dy, dw, dh, bmp, 0, 0, sw, sh, omAlpha, 255, stFastLinear);
         } else {
-            layer.stretchCopy(dx, dy, dw, dh, artworkScratch, Math.round(sx), Math.round(sy),
-                Math.max(1, Math.round(sw)), Math.max(1, Math.round(sh)), stLinear);
+            layer.stretchCopy(dx, dy, dw, dh, bmp, Math.round(sx), Math.round(sy),
+                Math.max(1, Math.round(sw)), Math.max(1, Math.round(sh)), stFastLinear);
         }
-        artworkScratch.setSize(1, 1);
         roundImageCorners(layer, width, height, radius, contain);
         uiArtworkLoads++;
         return true;
+    } catch (e) {
+        clearLayer(layer);
+        Debug.message("[launcher-artwork] cached thumbnail unreadable: " + e.message);
+        return false;
+    }
+}
+function loadUIThumbnail(layer, path, width, height, radius, contain = false) {
+    // Draw the preprocessed thumbnails and the bundled logo at canvas size.
+    try {
+        if (artworkScratch == null) artworkScratch = new Bitmap();
+        artworkScratch.load(path);
+        var ok = renderUIThumbnailFromBitmap(layer, artworkScratch, width, height, radius, contain);
+        artworkScratch.setSize(1, 1);
+        return ok;
     } catch (e) {
         if (artworkScratch != null) artworkScratch.setSize(1, 1);
         clearLayer(layer);
@@ -687,7 +700,102 @@ function loadUIThumbnail(layer, path, width, height, radius, contain = false) {
         return false;
     }
 }
-function prepareCachedArtwork(entry, game, withPreview) {
+function ensurePreviewLoader() {
+    if (previewLoader != null) return previewLoader;
+    previewLoader = new Bitmap();
+    previewLoader.onLoaded = function(meta, async, error, message) {
+        onPreviewAsyncLoaded(meta, async, error, message);
+    };
+    return previewLoader;
+}
+function applyPreviewLoaded(entry, path, bmp, error, message) {
+    var box = PREVIEW_PANEL;
+    if (!error) {
+        if (entry.previewLayer == null) {
+            entry.previewLayer = childLayer(box.x, box.y, box.w, box.h);
+            overlayLayer.bringToFront();
+        }
+        entry.previewLoaded = renderUIThumbnailFromBitmap(entry.previewLayer, bmp, box.w, box.h, 18, true);
+    } else {
+        entry.previewLoaded = false;
+        if (entry.previewLayer != null) clearLayer(entry.previewLayer);
+        Debug.message("[launcher-artwork] cached thumbnail unreadable: " + message);
+    }
+    entry.previewStamp = path;
+    if (!launching && uiActiveEntry == entry) {
+        if (entry.previewLayer != null) entry.previewLayer.visible = entry.previewLoaded;
+        if (featurePanel != null) {
+            if (entry.previewLoaded) featurePanel.visible = false;
+            else {
+                var active = currentGame();
+                if (active != null && active.folder == entry.folder)
+                    showFeaturePanel(active.seed % TONES.count, "未设置封面");
+            }
+        }
+    } else if (entry.previewLayer != null) {
+        entry.previewLayer.visible = false;
+    }
+}
+function requestPreviewAsync(game, isPrefetch) {
+    if (launching || game == null || game.previewPath == "") return false;
+    if (isPrefetch && mode != "home") return false;
+    var entry = findUICache(game.folder);
+    if (entry != null && entry.previewStamp == game.previewPath) return false;
+    var loader = ensurePreviewLoader();
+    if (typeof(loader.loadAsync) == "undefined") {
+        if (entry != null) prepareCachedArtwork(entry, game, true, true);
+        return false;
+    }
+    if (loader.loading) {
+        if (!isPrefetch) {
+            if (previewLoadActive != null && previewLoadActive.folder == game.folder &&
+                previewLoadActive.path == game.previewPath && previewLoadActive.gen == previewLoadGen) {
+                previewLoadPending = null;
+            } else {
+                previewLoadPending = %[folder:game.folder, path:game.previewPath, gen:previewLoadGen];
+            }
+        }
+        return true;
+    }
+    previewLoadActive = %[folder:game.folder, path:game.previewPath, gen:previewLoadGen, isPrefetch:isPrefetch];
+    try {
+        loader.loadAsync(game.previewPath);
+        return true;
+    } catch (e) {
+        previewLoadActive = null;
+        if (entry != null) {
+            entry.previewLoaded = false;
+            entry.previewStamp = game.previewPath;
+            if (entry.previewLayer != null) { clearLayer(entry.previewLayer); entry.previewLayer.visible = false; }
+        }
+        Debug.message("[launcher-artwork] async load failed: " + e.message);
+        return false;
+    }
+}
+function onPreviewAsyncLoaded(meta, async, error, message) {
+    var req = previewLoadActive;
+    previewLoadActive = null;
+    if (launching || req == null || req.gen != previewLoadGen) {
+        if (previewLoader != null && !previewLoader.loading) {
+            try { previewLoader.setSize(1, 1); } catch (e) { }
+        }
+        return;
+    }
+    var entry = findUICache(req.folder);
+    if (entry != null && entry.folder == req.folder) {
+        applyPreviewLoaded(entry, req.path, previewLoader, error, message);
+    }
+    if (previewLoader != null && !previewLoader.loading) {
+        try { previewLoader.setSize(1, 1); } catch (e) { }
+    }
+    if (previewLoadPending != null && previewLoadPending.gen == previewLoadGen && !launching) {
+        var next = previewLoadPending;
+        previewLoadPending = null;
+        var active = currentGame();
+        if (active != null && active.folder == next.folder) requestPreviewAsync(active, false);
+    }
+}
+function prepareCachedArtwork(entry, game, withPreview, syncPreview = false) {
     if (entry.avatarStamp != game.avatarPath) {
         entry.avatarLoaded = false;
         if (game.avatarPath != "") {
@@ -699,17 +807,120 @@ function prepareCachedArtwork(entry, game, withPreview) {
     // Only the selected game shows its large preview, so decoding it for every
     // visible row would stall a page change for art nobody sees yet.
     if (withPreview && entry.previewStamp != game.previewPath) {
-        entry.previewLoaded = false;
-        if (game.previewPath != "") {
+        if (game.previewPath == "") {
+            entry.previewLoaded = false;
+            if (entry.previewLayer != null) { invalidate entry.previewLayer; entry.previewLayer = null; }
+            entry.previewStamp = "";
+        } else if (syncPreview) {
+            entry.previewLoaded = false;
             var box = PREVIEW_PANEL;
             if (entry.previewLayer == null) {
                 entry.previewLayer = childLayer(box.x, box.y, box.w, box.h);
                 overlayLayer.bringToFront();
             }
             entry.previewLoaded = loadUIThumbnail(entry.previewLayer, game.previewPath, box.w, box.h, 18, true);
-        } else if (entry.previewLayer != null) { invalidate entry.previewLayer; entry.previewLayer = null; }
-        entry.previewStamp = game.previewPath;
+            entry.previewStamp = game.previewPath;
+        }
     }
+}
+// Moving to another game costs 43-70 ms to decode the new 960x540 preview on
+// CPU; doing it synchronously blocked the input frame.  Previews now decode
+// asynchronously on the background image-load worker and blit via NEON
+// stFastLinear, while this queue warms visible rows and neighbour previews
+// during idle ticks without blocking selection or scrolling.
+var PREFETCH_IDLE_MS = 80;
+var prefetchQueue = new Array(), prefetchHandler = null, prefetchArmedAt = 0;
+var prefetchSeed = "", prefetchDir = 1;
+function prefetchQueued(index, kind) {
+    for (var i = 0; i < prefetchQueue.count; i++)
+        if (prefetchQueue[i].index == index && prefetchQueue[i].kind == kind) return true;
+    return false;
+}
+function prefetchAdd(index, kind) {
+    index = Math.floor(index);
+    if (index < 0 || index >= games.count || prefetchQueued(index, kind)) return;
+    prefetchQueue.add(%[index: index, kind: kind]);
+}
+function prefetchPlan() {
+    prefetchQueue = new Array();
+    if (mode != "home" || launching || games.count == 0) return;
+    var step = prefetchDir >= 0 ? 1 : -1;
+    var ahead = railPageStart + GAMES_PER_PAGE;
+    var prevPage = railPageStart - GAMES_PER_PAGE;
+    // Decode immediate neighbours first, then every visible row on this page,
+    // then adjacent page heads -- all on the async worker thread.
+    prefetchAdd(selectedFolder + step, "preview");
+    prefetchAdd(selectedFolder - step, "preview");
+    var pageEnd = railPageEnd();
+    for (var v = 0; v < VISIBLE_ROWS && listTop + v < pageEnd; v++) {
+        var idx = listTop + v;
+        if (idx != selectedFolder) prefetchAdd(idx, "preview");
+    }
+    prefetchAdd(ahead, "preview");
+    if (prevPage >= 0) prefetchAdd(prevPage, "preview");
+    // Rows a one-step scroll reveals, before the scroll starts rather than
+    // while it animates.
+    prefetchAdd(listTop + VISIBLE_ROWS + 1, "row");
+    prefetchAdd(listTop + VISIBLE_ROWS + 2, "row");
+    // Rows of the neighbouring pages: a page step then paints nothing.
+    for (var i = 0; i < GAMES_PER_PAGE; i++) {
+        prefetchAdd(ahead + i, "row");
+        prefetchAdd(prevPage + i, "row");
+    }
+}
+function prefetchFront() {
+    if (prefetchQueue.count == 0) return null;
+    var item = prefetchQueue[0], rest = new Array();
+    for (var i = 1; i < prefetchQueue.count; i++) rest.add(prefetchQueue[i]);
+    prefetchQueue = rest;
+    return item;
+}
+function stopPrefetch() {
+    if (prefetchHandler != null) { System.removeContinuousHandler(prefetchHandler); prefetchHandler = null; }
+    prefetchQueue = new Array();
+}
+function cancelPrefetch() { stopPrefetch(); prefetchSeed = ""; }
+function prefetchTick(tick) {
+    if (mode != "home" || launching) { stopPrefetch(); return; }
+    // Never start work into a frame the scroll animation is using.
+    if (railHandler != null || tick - prefetchArmedAt < PREFETCH_IDLE_MS) return;
+    if (prefetchQueue.count == 0) { stopPrefetch(); return; }
+    if (prefetchQueue[0].kind == "preview" && previewLoader != null && previewLoader.loading) return;
+    var item = prefetchFront();
+    if (item == null) { stopPrefetch(); return; }
+    var game = games[Math.floor(item.index)];
+    if (game == null) return;
+    var started = nowMs();
+    var entry = findUICache(game.folder);
+    if (entry == null) entry = cachedUIFor(game, "", false);
+    if (entry != null) {
+        var plainStamp = game.folder + "|" + game.name + "|" + game.initial + "|" + game.seed + "|" + game.avatarPath;
+        if (item.kind == "row" && entry.plain != null) {
+            if (entry.plainStamp != plainStamp) {
+                drawRow(entry.plain, game, false);
+                entry.plainStamp = plainStamp;
+                uiCachePaints++;
+            }
+            entry.listIndex = Math.floor(item.index);
+        } else if (item.kind == "preview" && game.previewPath != "" && entry.previewStamp != game.previewPath) {
+            requestPreviewAsync(game, true);
+        }
+    }
+    if (launcherTiming)
+        Debug.message("[launcher-prefetch] " + item.kind + " " + game.folder + " ms=" + (nowMs() - started));
+    if (prefetchQueue.count == 0) stopPrefetch();
+}
+function syncPrefetch() {
+    if (mode != "home" || launching || games.count == 0) { cancelPrefetch(); return; }
+    var seed = selectedFolder + ":" + listTop;
+    if (seed == prefetchSeed) return;
+    cancelPrefetch();
+    prefetchSeed = seed;
+    prefetchPlan();
+    if (prefetchQueue.count == 0) return;
+    prefetchArmedAt = nowMs();
+    prefetchHandler = function(tick) { prefetchTick(tick); };
+    System.addContinuousHandler(prefetchHandler);
 }
 function drawGameAvatar(layer, game, x, y) {
     var tone = TONES[game.seed % TONES.count];
@@ -817,6 +1028,8 @@ function hideUICacheEntry(entry) {
     if (entry.previewLayer != null) entry.previewLayer.visible = false;
 }
 function resetUICache() {
+    previewLoadGen++;
+    previewLoadPending = null;
     paintTo(launcherLayer);
     if (uiLayerCache.count > 0) {
         for (var i = 0; i < uiLayerCache.count; i++) {
@@ -871,6 +1084,8 @@ function cachedUIFor(game, status, active) {
             }
             hideUICacheEntry(entry);
             entry.plainShown = false;
+            entry.previewLoaded = false;
+            entry.previewStamp = "@new";
             uiCacheEvictions++;
         }
         entry.folder = game.folder;
@@ -878,7 +1093,7 @@ function cachedUIFor(game, status, active) {
     }
     entry.used = ++uiCacheClock;
     var tEntry = nowMs();
-    prepareCachedArtwork(entry, game, active);
+    prepareCachedArtwork(entry, game, active, active && !launcherWindow.visible);
     var tArt = nowMs();
     var commonStamp = game.folder + "|" + game.name + "|" + game.initial + "|" + game.seed;
     var rowStamp = commonStamp + "|" + game.avatarPath;
@@ -963,9 +1178,16 @@ function drawDetail(game) {
         selectionLayer = entry.row;
         detailLayer = entry.detail;
     }
-    if (entry.previewLayer != null) entry.previewLayer.visible = entry.previewLoaded;
-    if (entry.previewLoaded) featurePanel.visible = false;
-    else showFeaturePanel(game.seed % TONES.count, "未设置封面");
+    var previewReady = entry.previewStamp == game.previewPath && entry.previewLoaded;
+    if (entry.previewLayer != null) entry.previewLayer.visible = previewReady;
+    if (previewReady) {
+        featurePanel.visible = false;
+    } else if (game.previewPath == "") {
+        showFeaturePanel(game.seed % TONES.count, "未设置封面");
+    } else {
+        showFeaturePanel(game.seed % TONES.count, "");
+        requestPreviewAsync(game, false);
+    }
     detailLayer.visible = true;
 }
 function drawEmpty() {
@@ -985,6 +1207,8 @@ function pageMark(label, start, extra) {
     if (launcherTiming) Debug.message("[launcher-page] " + label + "=" + (nowMs() - start) + "ms" + extra);
 }
 function redraw() {
+    var tRedraw = nowMs();
+    var tDetail = tRedraw, tChrome = tRedraw;
     if (drawnCount != games.count || drawnMemory != memoryOk) {
         drawBase();
         drawnCount = games.count; drawnMemory = memoryOk;
@@ -999,20 +1223,30 @@ function redraw() {
                 " paints=" + uiCachePaints + " evictions=" + uiCacheEvictions);
             drawnTop = listTop;
         }
-        var tDetail = nowMs();
+        var tDetailStart = nowMs();
         drawDetail(currentGame());
         layoutRailRows();
-        if (pageChanged) pageMark("detail", tDetail, "");
+        if (pageChanged) pageMark("detail", tDetailStart, "");
+        tDetail = tDetailStart;
     }
     drawRailChrome();
     drawPageIndicator();
     updateHomeControls();
+    var tChrome = nowMs();
     overlayLayer.visible = false;
     if (launching) drawLaunching();
     else if (mode == "entry") drawEntryDialog();
     else if (mode == "artwork") drawArtworkDialog();
     else if (mode == "exit") drawExitConfirm();
     else if (mode == "controls") drawControls();
+    syncPrefetch();
+    if (launcherTiming) {
+        var redrawCost = nowMs() - tRedraw;
+        if (redrawCost >= 24)
+            Debug.message("[launcher-redraw] " + redrawCost + "ms rows=" + (tDetail - tRedraw) +
+                " detail=" + (tChrome - tDetail) + " tail=" + (nowMs() - tChrome) +
+                " selected=" + selectedFolder + " top=" + listTop);
+    }
 }
 function modalStart(x, y, w, h) {
     stopRailMotion();
@@ -1192,7 +1426,11 @@ function persistArtworkChoice(path, role) {
     var game = currentGame();
     if (game != null && game.folder == artworkFolder) {
         if (role == "avatar") { game.avatarPath = path; drawnTop = -1; }
-        else game.previewPath = path;
+        else {
+            game.previewPath = path;
+            var entry = findUICache(game.folder);
+            if (entry != null) { entry.previewStamp = "@new"; entry.previewLoaded = false; }
+        }
     }
 }
 function applyArtwork() {
@@ -1524,6 +1762,7 @@ function setHoverControl(control) {
 }
 function moveRail(delta) {
     if (games.count == 0) return;
+    prefetchDir = delta;
     var end = railPageEnd();
     var first = railPageStart + ((railTarget + GAME_ROW.step - 1) \ GAME_ROW.step);
     var last = railPageStart + ((railTarget + RAIL_VIEW.h - GAME_ROW.h) \ GAME_ROW.step);
@@ -1531,6 +1770,7 @@ function moveRail(delta) {
     if (selectedFolder < first) index = first;
     if (selectedFolder > last) index = last;
     index = Math.max(railPageStart, Math.min(index, end - 1));
+    index = Math.floor(index);
     if (index == selectedFolder) return;
     selectFolder(index);
     keepSelectionVisible(true);
@@ -1539,6 +1779,7 @@ function moveRail(delta) {
 function pageRail(delta) {
     var first = railPageStart + delta * GAMES_PER_PAGE;
     if (first < 0 || first >= games.count) return;
+    prefetchDir = delta;
     selectFolder(first);
     keepSelectionVisible(false);
     redraw();
@@ -1628,6 +1869,7 @@ launcherWindow.onDeactivate = function() {
 };
 launcherWindow.onKeyDown = function(key, shift) {
     if (launching) return;
+    cancelPrefetch();
     // Switch: physical A=PAD1, B=PAD2, X=PAD3, Y=PAD4.
     var confirm = key == 0x1C0 || key == 0x0D || key == 0x20;
     var back = key == 0x1C1 || key == 0x1B;

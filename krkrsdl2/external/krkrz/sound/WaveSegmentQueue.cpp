@@ -41,9 +41,11 @@ void tTVPWaveSegmentQueue::Enqueue(const tTVPWaveSegment & segment)
 		// 既存のセグメントが 1 個以上ある
 		tTVPWaveSegment & last = Segments.back();
 		// 最後のセグメントとこれから追加しようとするセグメントが連続してるか？
-		if(last.Start + last.Length == segment.Start &&
+		const bool sameScale = last.Length && segment.Length &&
 			(double)last.FilteredLength / last.Length ==
-			(double)segment.FilteredLength / segment.Length)
+			(double)segment.FilteredLength / segment.Length;
+		const bool generated = !last.Length && !segment.Length;
+		if(last.Start + last.Length == segment.Start && (sameScale || generated))
 		{
 			// 連続していて、かつ、比率も完全に同じなので
 			// 既存の最後のセグメントを延長する
@@ -123,17 +125,18 @@ void tTVPWaveSegmentQueue::Dequeue(tTVPWaveSegmentQueue & dest, tjs_int64 length
 			// → 要素を途中でぶったぎって dest にエンキュー
 			// FilteredLength を元に切り出しを行ってるので
 			// Length は 線形補間を行う
+			const bool generated = Segments.front().Length == 0;
 			tjs_int64 newlength =
 				static_cast<tjs_int64>(
 					(double)Segments.front().Length / (double)Segments.front().FilteredLength * remain);
-			if(newlength > 0)
+			if(newlength > 0 || generated)
 				dest.Enqueue(tTVPWaveSegment(Segments.front().Start, newlength, remain));
 
 			// Segments.front() の Start, Length と FilteredLength を修正
 			Segments.front().Start += newlength;
 			Segments.front().Length -= newlength;
 			Segments.front().FilteredLength -= remain;
-			if(Segments.front().Length == 0 || Segments.front().FilteredLength == 0)
+			if((Segments.front().Length == 0 && !generated) || Segments.front().FilteredLength == 0)
 			{
 				// ぶった切った結果 (線形補完した結果の誤差で)
 				// 長さが0になってしまった

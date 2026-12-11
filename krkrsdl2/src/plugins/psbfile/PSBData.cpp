@@ -1,7 +1,7 @@
 #include "tjsCommHead.h"
 #include "tjsError.h"
 #include "PSBData.h"
-#include "Platform.h"
+#include "KrkrNSLog.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -34,12 +34,12 @@ bool PSBHeader::parsePSBHeader(TJS::tTJSBinaryStream* stream)
 
     if (!memcmp(signature, "MDF", 3) || !memcmp(signature, "MFL", 3))
     {
-        TVPConsoleLog("Maybe a MDF file");
+        KRKRNS_LOG("[psb] Maybe an MDF file");
         return false;
     }
     if (memcmp(signature, "PSB", 3))
     {
-        TVPConsoleLog("Not a valid PSB file");
+        KRKRNS_LOG("[psb] Not a valid PSB file");
         return false;
     }
     if (offsetNames < stream->GetSize())
@@ -69,7 +69,7 @@ bool parsePSBArray(std::vector<tjs_uint32>* target, tjs_int8 n, TJS::tTJSBinaryS
 {
     if (n < 0 || n > 8)
     {
-        TVPConsoleLog("bad length type size");
+        KRKRNS_LOG("[psb] bad length type size");
         return false;
     }
     const auto readUnsigned = [](const std::uint8_t* bytes, int width) {
@@ -83,13 +83,13 @@ bool parsePSBArray(std::vector<tjs_uint32>* target, tjs_int8 n, TJS::tTJSBinaryS
     const auto count = readUnsigned(buffer, n);
     if (count > INT32_MAX)
     {
-        TVPConsoleLog("Long array is not supported yet");
+        KRKRNS_LOG("[psb] Long array is not supported yet");
         return false;
     }
     const int entryWidth = stream->ReadI8LE() - static_cast<int>(PSBObjType::NumberN8);
     if (entryWidth < 0 || entryWidth > 8)
     {
-        TVPConsoleLog("bad array entry width");
+        KRKRNS_LOG("[psb] bad array entry width");
         return false;
     }
     if (entryWidth == 0)

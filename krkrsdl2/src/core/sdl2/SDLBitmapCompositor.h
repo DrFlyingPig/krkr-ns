@@ -141,6 +141,11 @@ public:
     // SyncCPU never invalidates a correct GPU texture. Before any CPU writer
     // the engine must SyncCPU, increment its version, then call CPUWritten.
     bool SyncCPU(const BitmapView& bitmap);
+    // Materialize a GPU-direct texture (e.g. native E-mote FBO texture) into a
+    // bitmap's CPU mirror on demand when CPU composition or transitions read it.
+    bool ReadGPUDirectTexture(unsigned glTexture, bool flipped,
+                              std::uint8_t* row0, std::ptrdiff_t pitch,
+                              int width, int height);
     void CPUWritten(const BitmapView& bitmap) noexcept;
     // A bounded CPU writer can certify one consecutive generation for an
     // existing source texture. An empty rectangle certifies unchanged pixels.

@@ -1,16 +1,25 @@
 #pragma once
 // Isolated experiment only. No production ABI or thread-safety guarantee.
+#include <atomic>
 #include <functional>
 #include <exception>
 #include <memory>
 #include "tjsInterface.h"
 #include "transaction_test_hooks.h"
+#if defined(__GNUC__) || defined(__clang__)
+#define KRKR_PROOF_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define KRKR_PROOF_UNLIKELY(x) (x)
+#endif
 namespace TJS {
+class tTJSDispatch;
 iTJSDispatch2 *UnsafeArrayFactoryNoCreateImpl();
 iTJSDispatch2 *UnsafeDictionaryFactoryNoCreateImpl();
 }
 namespace krkr_exact_proof {
 using TJS::iTJSDispatch2;
+inline constexpr tjs_uint8 kFlagPending = 1u;
+inline constexpr tjs_uint8 kFlagFactory = 2u;
 using Callback = std::function<void()>;
 using SavePointLookup = std::function<bool(tjs_int64 point, tjs_int &line)>;
 using SavePointSlotRead = std::function<bool(tjs_int index, TJS::tTJSVariant &value)>;
@@ -24,17 +33,34 @@ struct FactoryScanScope {
     FactoryScanScope(const FactoryScanScope &) = delete;
     FactoryScanScope &operator=(const FactoryScanScope &) = delete;
 };
+extern std::atomic<std::size_t> g_active_count;
+extern std::atomic<bool> g_life_active;
+
 // Hold exact pending receivers across the complete outer dispatch, including
 // a distinct pending objthis. No foreign plugin object is retained here.
 struct DispatchHold {
     iTJSDispatch2 *receiver=nullptr, *context=nullptr;
-    DispatchHold(iTJSDispatch2 *, iTJSDispatch2 *);
-    ~DispatchHold() noexcept(false);
+    inline DispatchHold(TJS::tTJSDispatch *a, iTJSDispatch2 *b);
+    DispatchHold(iTJSDispatch2 *a, iTJSDispatch2 *b) {
+        if (KRKR_PROOF_UNLIKELY(g_active_count.load(std::memory_order_relaxed) != 0))
+            InitSlow(a, b);
+    }
+    ~DispatchHold() noexcept(false) {
+        if (KRKR_PROOF_UNLIKELY(receiver != nullptr || context != nullptr))
+            DestroySlow();
+    }
     DispatchHold(const DispatchHold &)=delete;
     DispatchHold &operator=(const DispatchHold &)=delete;
     // Release at the NativeInstanceSupport return boundary. False means the
     // receiver was destroyed and its borrowed native pointer cannot be used.
-    bool ReleaseReceiver();
+    bool ReleaseReceiver() {
+        if (!KRKR_PROOF_UNLIKELY(receiver != nullptr)) return true;
+        auto *p=receiver; receiver=nullptr;
+        return p->Release()!=0;
+    }
+private:
+    void InitSlow(iTJSDispatch2 *a, iTJSDispatch2 *b);
+    void DestroySlow() noexcept(false);
 };
 void BeforeStoredEnum(iTJSDispatch2 *object);
 
@@ -117,4 +143,27 @@ struct TransactionScope {
 void TransactionPoint(krkr_lazy_transaction_test::Point, iTJSDispatch2 *, std::size_t);
 
 bool BeforeClassMutation(iTJSDispatch2 *object);
+
+inline void AccessFast(TJS::tTJSDispatch *object);
+inline void ForgetFast(TJS::tTJSDispatch *object) noexcept;
+inline bool BeforeClassMutationFast(TJS::tTJSDispatch *object);
+inline void BeforeStoredEnumFast(TJS::tTJSDispatch *object);
+
+inline void AccessFast(iTJSDispatch2 *object) {
+    if (KRKR_PROOF_UNLIKELY(g_active_count.load(std::memory_order_relaxed) != 0))
+        Access(object);
+}
+inline void ForgetFast(iTJSDispatch2 *object) noexcept {
+    if (KRKR_PROOF_UNLIKELY(g_active_count.load(std::memory_order_relaxed) != 0))
+        Forget(object);
+}
+inline bool BeforeClassMutationFast(iTJSDispatch2 *object) {
+    if (KRKR_PROOF_UNLIKELY(g_active_count.load(std::memory_order_relaxed) != 0))
+        return BeforeClassMutation(object);
+    return false;
+}
+inline void ObserveDestructionFast(iTJSDispatch2 *object) noexcept {
+    if (KRKR_PROOF_UNLIKELY(g_life_active.load(std::memory_order_relaxed)))
+        ObserveDestruction(object);
+}
 }

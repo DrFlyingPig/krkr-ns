@@ -28,7 +28,7 @@ tTVPFontFaceReuseScope::tTVPFontFaceReuseScope()
 tTVPFontFaceReuseScope::~tTVPFontFaceReuseScope()
 {
 	if (Rasterizer) {
-		if (--Rasterizer->FaceReuseDepth == 0) Rasterizer->RecentFaces = {};
+		if (Rasterizer->FaceReuseDepth > 0) --Rasterizer->FaceReuseDepth;
 		Rasterizer->Release();
 	}
 }
@@ -117,19 +117,27 @@ void FreeTypeFontRasterizer::ApplyFont( const tTVPFont& font ) {
 		Face->GetOption(TVP_FACE_OPTIONS_FILE) != !!(opt & TVP_FACE_OPTIONS_FILE);
 	if (recreate) {
 		std::unique_ptr<tFreeTypeFace> next;
-		if (FaceReuseDepth && !(opt & TVP_FACE_OPTIONS_FILE)) {
-			for (auto &cached : RecentFaces) {
-				if (!cached || !cached->MatchesFontRequest(faces, opt)) continue;
-				next = std::move(cached);
+		std::size_t hitIndex = RecentFaces.size();
+		if (!(opt & TVP_FACE_OPTIONS_FILE)) {
+			for (std::size_t idx = 0; idx < RecentFaces.size(); ++idx) {
+				if (!RecentFaces[idx] || !RecentFaces[idx]->MatchesFontRequest(faces, opt)) continue;
+				next = std::move(RecentFaces[idx]);
+				hitIndex = idx;
 				break;
 			}
 		}
 		if (!next) next = std::make_unique<tFreeTypeFace>(faces, opt);
 
-		if (FaceReuseDepth && Face && !catalogChanged && !Face->GetOption(TVP_FACE_OPTIONS_FILE)) {
+		if (Face && !catalogChanged && !Face->GetOption(TVP_FACE_OPTIONS_FILE)) {
 			Face->PrepareForReuse();
-			if (RecentFaces[0]) RecentFaces[1] = std::move(RecentFaces[0]);
+			const std::size_t shiftEnd = hitIndex < RecentFaces.size() ? hitIndex : (RecentFaces.size() - 1);
+			for (std::size_t idx = shiftEnd; idx > 0; --idx)
+				RecentFaces[idx] = std::move(RecentFaces[idx - 1]);
 			RecentFaces[0] = std::move(Face);
+		} else if (hitIndex < RecentFaces.size()) {
+			for (std::size_t idx = hitIndex; idx + 1 < RecentFaces.size(); ++idx)
+				RecentFaces[idx] = std::move(RecentFaces[idx + 1]);
+			RecentFaces.back().reset();
 		}
 		Face = std::move(next);
 	}

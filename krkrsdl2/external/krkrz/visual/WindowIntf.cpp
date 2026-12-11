@@ -481,6 +481,7 @@ void tTJSNI_BaseWindow::OnResize()
 	if(!CanDeliverEvents()) return;
 #ifdef __SWITCH__
 	++InputSerial;
+	++ResizeSerial;
 #endif
 	if(Owner)
 	{
@@ -1599,13 +1600,19 @@ TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsWarmSettingsAtlas)
 	if (!Application || !Application->GetAsyncImageLoader() ||
 		TVPGetGraphicCacheLimit() < 64ULL * 1024 * 1024) return TJS_S_OK;
 
-	// These are the largest atlases in the matched settings layout.
-	// Use the same extensionless keys as the UI loader.
+	// Pre-decode the settings tab atlases on the async worker thread while the
+	// user is viewing the first tab. Missing atlases are skipped cheaply.
 	const tjs_char *const atlases[] = {
+		TJS_W("option_0simple__pack"),
+		TJS_W("option_1display__pack"),
+		TJS_W("option_2game1__pack"),
+		TJS_W("option_3game2__pack"),
 		TJS_W("option_4text__pack"),
 		TJS_W("option_5sound1__pack"),
-		TJS_W("option_8keyboard1__pack"),
 		TJS_W("option_5sound2__pack"),
+		TJS_W("option_6dialog__pack"),
+		TJS_W("option_7mouse__pack"),
+		TJS_W("option_8keyboard1__pack"),
 		TJS_W("option_9gamepad__pack"),
 	};
 	const auto index = static_cast<tjs_int>(*param[0]);
@@ -1644,7 +1651,7 @@ TJS_BEGIN_NATIVE_METHOD_DECL(__krkrnsCenterDialogueCursor)
 }
 TJS_END_NATIVE_METHOD_DECL(__krkrnsCenterDialogueCursor)
 
-// The settings dialog uses this to discard parked pages after control input.
+// The settings dialog uses this to cancel in-progress sliced builds on new input.
 TJS_BEGIN_NATIVE_PROP_DECL(__krkrnsInputSerial)
 {
 	TJS_BEGIN_NATIVE_PROP_GETTER
@@ -1657,6 +1664,20 @@ TJS_BEGIN_NATIVE_PROP_DECL(__krkrnsInputSerial)
 	TJS_DENY_NATIVE_PROP_SETTER
 }
 TJS_END_NATIVE_PROP_DECL(__krkrnsInputSerial)
+
+// The settings dialog uses this to discard parked pages after a window resize.
+TJS_BEGIN_NATIVE_PROP_DECL(__krkrnsResizeSerial)
+{
+	TJS_BEGIN_NATIVE_PROP_GETTER
+	{
+		TJS_GET_NATIVE_INSTANCE(_this, tTJSNI_Window);
+		*result = static_cast<tjs_int64>(_this->GetResizeSerial());
+		return TJS_S_OK;
+	}
+	TJS_END_NATIVE_PROP_GETTER
+	TJS_DENY_NATIVE_PROP_SETTER
+}
+TJS_END_NATIVE_PROP_DECL(__krkrnsResizeSerial)
 #endif
 TJS_BEGIN_NATIVE_PROP_DECL(visible)
 {

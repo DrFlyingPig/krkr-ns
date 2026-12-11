@@ -4280,8 +4280,27 @@ TVP_GL_FUNC_DECL(void, TVPDoBoxBlurAvg16_d_c, (tjs_uint32 *dest, tjs_uint16 *sum
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPDoBoxBlurAvg32_c, (tjs_uint32 *dest, tjs_uint32 *sum, const tjs_uint32 * add, const tjs_uint32 * sub, tjs_int n, tjs_int len))
 {
-	/* This function is very slow since using divisiion in loop. Function written in assembly should be used. */
 	tjs_int half_n = n >> 1;
+	if(n >= 2 && n <= 65000)
+	{
+		tjs_uint64 rcp = ((1ULL << 40) + (tjs_uint64)n - 1ULL) / (tjs_uint64)n;
+		tjs_uint32 s0 = sum[0], s1 = sum[1], s2 = sum[2], s3 = sum[3];
+		int i;
+		for(i = 0; i < len; ++i)
+		{
+			tjs_uint32 c0 = (tjs_uint32)(((tjs_uint64)(s0 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint32 c1 = (tjs_uint32)(((tjs_uint64)(s1 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint32 c2 = (tjs_uint32)(((tjs_uint64)(s2 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint32 c3 = (tjs_uint32)(((tjs_uint64)(s3 + (tjs_uint32)half_n) * rcp) >> 40);
+			dest[i] = c0 + (c1 << 8) + (c2 << 16) + (c3 << 24);
+			s0 += add[i*4+0] - sub[i*4+0];
+			s1 += add[i*4+1] - sub[i*4+1];
+			s2 += add[i*4+2] - sub[i*4+2];
+			s3 += add[i*4+3] - sub[i*4+3];
+		}
+		sum[0] = s0; sum[1] = s1; sum[2] = s2; sum[3] = s3;
+		return;
+	}
 	{
 		int ___index = 0;
 		len -= (4-1);
@@ -4363,8 +4382,28 @@ TVP_GL_FUNC_DECL(void, TVPDoBoxBlurAvg32_c, (tjs_uint32 *dest, tjs_uint32 *sum, 
 /*export*/
 TVP_GL_FUNC_DECL(void, TVPDoBoxBlurAvg32_d_c, (tjs_uint32 *dest, tjs_uint32 *sum, const tjs_uint32 * add, const tjs_uint32 * sub, tjs_int n, tjs_int len))
 {
-	/* This function is very slow since using divisiion in loop. Function written in assembly should be used. */
 	tjs_int half_n = n >> 1;
+	if(n >= 2 && n <= 65000)
+	{
+		tjs_uint64 rcp = ((1ULL << 40) + (tjs_uint64)n - 1ULL) / (tjs_uint64)n;
+		tjs_uint32 s0 = sum[0], s1 = sum[1], s2 = sum[2], s3 = sum[3];
+		int i;
+		for(i = 0; i < len; ++i)
+		{
+			tjs_int a = (tjs_int)(((tjs_uint64)(s3 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint8 * t = TVPDivTable + (a << 8);
+			tjs_uint32 c0 = (tjs_uint32)(((tjs_uint64)(s0 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint32 c1 = (tjs_uint32)(((tjs_uint64)(s1 + (tjs_uint32)half_n) * rcp) >> 40);
+			tjs_uint32 c2 = (tjs_uint32)(((tjs_uint64)(s2 + (tjs_uint32)half_n) * rcp) >> 40);
+			dest[i] = t[c0] + (t[c1] << 8) + (t[c2] << 16) + ((tjs_uint32)a << 24);
+			s0 += add[i*4+0] - sub[i*4+0];
+			s1 += add[i*4+1] - sub[i*4+1];
+			s2 += add[i*4+2] - sub[i*4+2];
+			s3 += add[i*4+3] - sub[i*4+3];
+		}
+		sum[0] = s0; sum[1] = s1; sum[2] = s2; sum[3] = s3;
+		return;
+	}
 	{
 		int ___index = 0;
 		len -= (4-1);

@@ -954,6 +954,7 @@ void tTJSNI_BaseWaveSoundBuffer::RebuildFilterChain()
 
 	// reset filter output
 	FilterOutput = LoopManager;
+	std::vector<tFilterObjectAndInterface> candidates;
 
 	// for each filter ...
 	for(int i = 0; i < count; i++)
@@ -967,18 +968,15 @@ void tTJSNI_BaseWaveSoundBuffer::RebuildFilterChain()
 		iTVPBasicWaveFilter * filter =
 			reinterpret_cast<iTVPBasicWaveFilter *>((tjs_intptr_t)(tjs_int64)iface_v);
 		// save to the backupped array
-		FilterInterfaces.push_back(tFilterObjectAndInterface(v, filter));
+		if(filter) candidates.emplace_back(v, filter);
 	}
 
-	// reset filter output
-	FilterOutput = LoopManager;
-
-	// for each filter ...
-	for(std::vector<tFilterObjectAndInterface>::iterator i = FilterInterfaces.begin();
-		i != FilterInterfaces.end(); i++)
+	// A failed Recreate must leave other waves' active filters owned by those waves.
+	FilterInterfaces.reserve(candidates.size());
+	for(auto &candidate : candidates)
 	{
-		// recreate filter
-		FilterOutput = i->Interface->Recreate(FilterOutput);
+		FilterOutput = candidate.Interface->Recreate(FilterOutput);
+		FilterInterfaces.push_back(std::move(candidate));
 	}
 }
 //---------------------------------------------------------------------------

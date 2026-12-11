@@ -99,6 +99,7 @@ void TJSDoVariantOperation(tjs_int op, tTJSVariant &target, const tTJSVariant *p
 tTJSDispatch::tTJSDispatch()
 {
 	BeforeDestructionCalled = false;
+	ExactProofFlags = 0;
 	RefCount = 1;
 #ifdef TVP_IN_PLUGIN_STUB // TVP plug-in support
 	TVPPluginGlobalRefCount++;
@@ -107,7 +108,7 @@ tTJSDispatch::tTJSDispatch()
 //---------------------------------------------------------------------------
 tTJSDispatch::~tTJSDispatch()
 {
-	::krkr_exact_proof::ObserveDestruction(this);
+	::krkr_exact_proof::ObserveDestructionFast(this);
 	if(!BeforeDestructionCalled)
 	{
 		BeforeDestructionCalled = true;
@@ -438,8 +439,8 @@ tTJSCustomObject::~tTJSCustomObject()
 void tTJSCustomObject::_Finalize(void)
 {
 	if(IsInvalidating) return; // to avoid re-entrance
-	if (CallFinalize) ::krkr_exact_proof::Access(this);
-	else ::krkr_exact_proof::Forget(this);
+	if (CallFinalize) ::krkr_exact_proof::AccessFast(this);
+	else ::krkr_exact_proof::ForgetFast(this);
 	IsInvalidating = true;
 	try
 	{
@@ -773,10 +774,10 @@ void tTJSCustomObject::RebuildHash()
 void tTJSCustomObject::RebuildHashOnNamedRead(bool accessPendingItems)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,nullptr);
-	if (accessPendingItems) ::krkr_exact_proof::Access(this);
+	if (accessPendingItems) ::krkr_exact_proof::AccessFast(this);
 	tjs_int predicted = 0;
 	if (!UnsafePredictRebuildSize(Count, predicted) || predicted != HashSize)
-		::krkr_exact_proof::BeforeClassMutation(this);
+		::krkr_exact_proof::BeforeClassMutationFast(this);
 	// Preserve evaluation of Count after a required outer barrier.
 	RebuildHashStorage(Count, accessPendingItems);
 }
@@ -789,23 +790,27 @@ void tTJSCustomObject::RebuildHash( tjs_int requestcount )
 void tTJSCustomObject::RebuildHashStorage(tjs_int requestcount, bool accessPendingItems)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,nullptr);
-	if (accessPendingItems) ::krkr_exact_proof::Access(this);
+	if (accessPendingItems) ::krkr_exact_proof::AccessFast(this);
 	tjs_int predicted = 0;
 	const bool known = UnsafePredictRebuildSize(requestcount, predicted);
 	const tjs_int oldSize = HashSize;
 	bool flushed = false;
 	if (!known || predicted != HashSize)
-		flushed = ::krkr_exact_proof::BeforeClassMutation(this);
+		flushed = ::krkr_exact_proof::BeforeClassMutationFast(this);
 	// Name-based diagnostics may also match another native class with the same
 	// name; the pointer and whether a real factory barrier ran are reported.
-	auto *nativeClass = dynamic_cast<tTJSNativeClass *>(this);
-	if (nativeClass) {
-		const ttstr &name = nativeClass->GetClassName();
-		const char *label = name == TJS_W("Array") ? "Array" :
-			(name == TJS_W("Dictionary") ? "Dictionary" : nullptr);
-		if (label) KRKRNS_LOG("[factory-rehash-size-proof] name=%s object=%p count=%d old=%d predicted=%d known=%d no-op=%d barrier=%d after=%d",
-			label, static_cast<void *>(this), requestcount, oldSize, predicted, known ? 1 : 0,
-			(known && predicted == oldSize) ? 1 : 0, flushed ? 1 : 0, HashSize);
+	if (KRKR_PROOF_UNLIKELY((GetExactProofFlags() & ::krkr_exact_proof::kFlagFactory) &&
+	                        ::krkr_exact_proof::g_active_count.load(std::memory_order_relaxed) != 0 &&
+	                        (flushed || !known || predicted != oldSize))) {
+		auto *nativeClass = dynamic_cast<tTJSNativeClass *>(this);
+		if (nativeClass) {
+			const ttstr &name = nativeClass->GetClassName();
+			const char *label = name == TJS_W("Array") ? "Array" :
+				(name == TJS_W("Dictionary") ? "Dictionary" : nullptr);
+			if (label) KRKRNS_LOG("[factory-rehash-size-proof] name=%s object=%p count=%d old=%d predicted=%d known=%d no-op=%d barrier=%d after=%d",
+				label, static_cast<void *>(this), requestcount, oldSize, predicted, known ? 1 : 0,
+				(known && predicted == oldSize) ? 1 : 0, flushed ? 1 : 0, HashSize);
+		}
 	}
 	// rebuild hash table
 	RebuildHashMagic = TJSGlobalRebuildHashMagic;
@@ -959,49 +964,60 @@ static const tjs_int TJSDeleteAllMembersStackLimit = 32;
 void tTJSCustomObject::DeleteAllMembers(void)
 {
 	::krkr_exact_proof::DispatchHold proofHold(IsInvalidating ? nullptr : this,nullptr);
-	::krkr_exact_proof::BeforeClassMutation(this); if (!IsInvalidating) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (!IsInvalidating) ::krkr_exact_proof::AccessFast(this);
 	DeleteNamedMembers();
 }
 //---------------------------------------------------------------------------
 void tTJSCustomObject::DeleteNamedMembers()
 {
+	if(Count == 0) return;
 	KrkrNSVMProfScope profile;
 	profile.Begin(TJS_W("Object.DeleteAllMembers"), -1, TJS_W("<native>"), 0, 0);
 	// delete all members
 	if(Count <= TJSDeleteAllMembersStackLimit) return _DeleteAllMembers();
 
 	std::vector<iTJSDispatch2*> vector;
+	vector.reserve(static_cast<std::size_t>(Count));
 	try
 	{
-		tTJSSymbolData * lv1, *lv1lim;
+		tTJSSymbolData * lv1 = Symbols;
+		tTJSSymbolData * const lv1lim = lv1 + HashSize;
+		tjs_int remaining = Count;
 
-		// list all members up that hold object
-		lv1 = Symbols;
-		lv1lim = lv1 + HashSize;
-		for(; lv1 < lv1lim; lv1++)
+		// Single pass: collect object references (to release after table teardown)
+		// and immediately free/clear slots; stop as soon as all Count members are visited.
+		for(; lv1 < lv1lim && remaining > 0; lv1++)
 		{
 			tTJSSymbolData * d = lv1->Next;
-			while(d)
+			if(d)
 			{
-				tTJSSymbolData * nextd = d->Next;
-				if(d->SymFlags & TJS_SYMBOL_USING)
+				lv1->Next = NULL;
+				while(d)
 				{
-					if(((tTJSVariant*)(&(d->Value)))->Type() == tvtObject)
+					tTJSSymbolData * nextd = d->Next;
+					if(d->SymFlags & TJS_SYMBOL_USING)
 					{
-						CheckObjectClosureRemove(*(tTJSVariant*)(&(d->Value)));
-						tTJSVariantClosure clo =
-							((tTJSVariant*)(&(d->Value)))->AsObjectClosureNoAddRef();
-						clo.AddRef();
-						if(clo.Object) vector.push_back(clo.Object);
-						if(clo.ObjThis) vector.push_back(clo.ObjThis);
-						((tTJSVariant*)(&(d->Value)))->Clear();
+						--remaining;
+						if(((tTJSVariant*)(&(d->Value)))->Type() == tvtObject)
+						{
+							CheckObjectClosureRemove(*(tTJSVariant*)(&(d->Value)));
+							tTJSVariantClosure clo =
+								((tTJSVariant*)(&(d->Value)))->AsObjectClosureNoAddRef();
+							clo.AddRef();
+							if(clo.Object) vector.push_back(clo.Object);
+							if(clo.ObjThis) vector.push_back(clo.ObjThis);
+							((tTJSVariant*)(&(d->Value)))->Clear();
+						}
+						d->Destory();
 					}
+					delete d;
+					d = nextd;
 				}
-				d = nextd;
 			}
 
 			if(lv1->SymFlags & TJS_SYMBOL_USING)
 			{
+				--remaining;
 				if(((tTJSVariant*)(&(lv1->Value)))->Type() == tvtObject)
 				{
 					CheckObjectClosureRemove(*(tTJSVariant*)(&(lv1->Value)));
@@ -1012,34 +1028,8 @@ void tTJSCustomObject::DeleteNamedMembers()
 					if(clo.ObjThis) vector.push_back(clo.ObjThis);
 					((tTJSVariant*)(&(lv1->Value)))->Clear();
 				}
-			}
-		}
-
-		// delete all members
-		lv1 = Symbols;
-		lv1lim = lv1 + HashSize;
-		for(; lv1 < lv1lim; lv1++)
-		{
-			tTJSSymbolData * d = lv1->Next;
-			while(d)
-			{
-				tTJSSymbolData * nextd = d->Next;
-				if(d->SymFlags & TJS_SYMBOL_USING)
-				{
-					d->Destory();
-				}
-
-				delete d;
-
-				d = nextd;
-			}
-
-			if(lv1->SymFlags & TJS_SYMBOL_USING)
-			{
 				lv1->PostClear();
 			}
-
-			lv1->Next = NULL;
 		}
 
 		Count = 0;
@@ -1070,35 +1060,42 @@ void tTJSCustomObject::_DeleteAllMembers(void)
 
 	try
 	{
-		tTJSSymbolData * lv1, *lv1lim;
+		tTJSSymbolData * lv1 = Symbols;
+		tTJSSymbolData * const lv1lim = lv1 + HashSize;
+		tjs_int remaining = Count;
 
-		// list all members up that hold object
-		lv1 = Symbols;
-		lv1lim = lv1 + HashSize;
-		for(; lv1 < lv1lim; lv1++)
+		for(; lv1 < lv1lim && remaining > 0; lv1++)
 		{
 			tTJSSymbolData * d = lv1->Next;
-			while(d)
+			if(d)
 			{
-				tTJSSymbolData * nextd = d->Next;
-				if(d->SymFlags & TJS_SYMBOL_USING)
+				lv1->Next = NULL;
+				while(d)
 				{
-					if(((tTJSVariant*)(&(d->Value)))->Type() == tvtObject)
+					tTJSSymbolData * nextd = d->Next;
+					if(d->SymFlags & TJS_SYMBOL_USING)
 					{
-						CheckObjectClosureRemove(*(tTJSVariant*)(&(d->Value)));
-						tTJSVariantClosure clo =
-							((tTJSVariant*)(&(d->Value)))->AsObjectClosureNoAddRef();
-						clo.AddRef();
-						if(clo.Object) dsps[num_dsps++] = clo.Object;
-						if(clo.ObjThis) dsps[num_dsps++] = clo.ObjThis;
-						((tTJSVariant*)(&(d->Value)))->Clear();
+						--remaining;
+						if(((tTJSVariant*)(&(d->Value)))->Type() == tvtObject)
+						{
+							CheckObjectClosureRemove(*(tTJSVariant*)(&(d->Value)));
+							tTJSVariantClosure clo =
+								((tTJSVariant*)(&(d->Value)))->AsObjectClosureNoAddRef();
+							clo.AddRef();
+							if(clo.Object) dsps[num_dsps++] = clo.Object;
+							if(clo.ObjThis) dsps[num_dsps++] = clo.ObjThis;
+							((tTJSVariant*)(&(d->Value)))->Clear();
+						}
+						d->Destory();
 					}
+					delete d;
+					d = nextd;
 				}
-				d = nextd;
 			}
 
 			if(lv1->SymFlags & TJS_SYMBOL_USING)
 			{
+				--remaining;
 				if(((tTJSVariant*)(&(lv1->Value)))->Type() == tvtObject)
 				{
 					CheckObjectClosureRemove(*(tTJSVariant*)(&(lv1->Value)));
@@ -1109,34 +1106,8 @@ void tTJSCustomObject::_DeleteAllMembers(void)
 					if(clo.ObjThis) dsps[num_dsps++] = clo.ObjThis;
 					((tTJSVariant*)(&(lv1->Value)))->Clear();
 				}
-			}
-		}
-
-		// delete all members
-		lv1 = Symbols;
-		lv1lim = lv1 + HashSize;
-		for(; lv1 < lv1lim; lv1++)
-		{
-			tTJSSymbolData * d = lv1->Next;
-			while(d)
-			{
-				tTJSSymbolData * nextd = d->Next;
-				if(d->SymFlags & TJS_SYMBOL_USING)
-				{
-					d->Destory();
-				}
-
-				delete d;
-
-				d = nextd;
-			}
-
-			if(lv1->SymFlags & TJS_SYMBOL_USING)
-			{
 				lv1->PostClear();
 			}
-
-			lv1->Next = NULL;
 		}
 
 		Count = 0;
@@ -1169,10 +1140,14 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 	if(hint && *hint)
 	{
 		// try finding via hint
-		// search over the chain
 		tjs_uint32 hash = *hint;
-		tjs_int cnt = 0;
 		tTJSSymbolData * lv1 = Symbols + (hash & HashMask);
+		if(lv1->Hash == hash && (lv1->SymFlags & TJS_SYMBOL_USING) && lv1->NameMatch(name))
+		{
+			return lv1;
+		}
+		// search over the chain
+		tjs_int cnt = 0;
 		tTJSSymbolData * prevd = lv1;
 		tTJSSymbolData * d = lv1->Next;
 		for(; d; prevd = d, d=d->Next, cnt++)
@@ -1183,7 +1158,7 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 				{
 					if(cnt>2)
 					{
-						if (::krkr_exact_proof::BeforeClassMutation(this)) return Find(name, hint);
+						if (::krkr_exact_proof::BeforeClassMutationFast(this)) return Find(name, hint);
 						// move to first
 						prevd->Next = d->Next;
 						d->Next = lv1->Next;
@@ -1191,14 +1166,6 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 					}
 					return d;
 				}
-			}
-		}
-
-		if(lv1->Hash == hash && (lv1->SymFlags & TJS_SYMBOL_USING))
-		{
-			if(lv1->NameMatch(name))
-			{
-				return lv1;
 			}
 		}
 	}
@@ -1215,8 +1182,13 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 
 	tTJSSymbolData * lv1 = Symbols + (hash & HashMask);
 
-	if(!(lv1->SymFlags & TJS_SYMBOL_USING) && lv1->Next == NULL)
-		return NULL; // lv1 is unused and does not have any chains
+	if(lv1->Hash == hash && (lv1->SymFlags & TJS_SYMBOL_USING) && lv1->NameMatch(name))
+	{
+		return lv1;
+	}
+
+	if(lv1->Next == NULL)
+		return NULL; // no collision chain
 
 	// search over the chain
 	tjs_int cnt = 0;
@@ -1230,7 +1202,7 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 			{
 				if(cnt>2)
 				{
-					if (::krkr_exact_proof::BeforeClassMutation(this)) return Find(name, hint);
+					if (::krkr_exact_proof::BeforeClassMutationFast(this)) return Find(name, hint);
 					// move to first
 					prevd->Next = d->Next;
 					d->Next = lv1->Next;
@@ -1238,14 +1210,6 @@ tTJSCustomObject::tTJSSymbolData * tTJSCustomObject::Find(const tjs_char * name,
 				}
 				return d;
 			}
-		}
-	}
-
-	if(lv1->Hash == hash && (lv1->SymFlags & TJS_SYMBOL_USING))
-	{
-		if(lv1->NameMatch(name))
-		{
-			return lv1;
 		}
 	}
 
@@ -1400,7 +1364,7 @@ tTJSCustomObject::FuncCall(tjs_uint32 flag, const tjs_char * membername, tjs_uin
 	tTJSVariant *result, tjs_int numparams, tTJSVariant **param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1480,7 +1444,7 @@ tTJSCustomObject::PropGet(tjs_uint32 flag, const tjs_char * membername, tjs_uint
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(RebuildHashMagic != TJSGlobalRebuildHashMagic)
 	{
 #if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
@@ -1589,7 +1553,7 @@ tTJSCustomObject::PropSet(tjs_uint32 flag, const tjs_char *membername, tjs_uint3
 	const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::BeforeClassMutation(this); if (membername) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1672,7 +1636,7 @@ tTJSCustomObject::GetCount(tjs_int *result, const tjs_char *membername, tjs_uint
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1688,7 +1652,7 @@ tTJSCustomObject::PropSetByVS(tjs_uint32 flag, tTJSVariantString *membername,
 	const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::BeforeClassMutation(this); if (membername) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1770,7 +1734,7 @@ tjs_error TJS_INTF_METHOD
 tTJSCustomObject::EnumMembers(tjs_uint32 flag, tTJSVariantClosure *callback, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity()) return TJS_E_INVALIDOBJECT;
 
 	InternalEnumMembers(flag, callback, objthis);
@@ -1783,7 +1747,7 @@ tTJSCustomObject::DeleteMember(tjs_uint32 flag, const tjs_char *membername, tjs_
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::BeforeClassMutation(this); if (membername) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1820,7 +1784,7 @@ tTJSCustomObject::Invalidate(tjs_uint32 flag, const tjs_char *membername, tjs_ui
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::BeforeClassMutation(this); if (membername) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -1872,7 +1836,7 @@ tTJSCustomObject::IsValid(tjs_uint32 flag, const tjs_char *membername, tjs_uint3
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(membername == NULL)
 	{
 		if(IsInvalidated) return TJS_S_FALSE;
@@ -1922,7 +1886,7 @@ tTJSCustomObject::CreateNew(tjs_uint32 flag, const tjs_char * membername, tjs_ui
 	iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2018,7 +1982,7 @@ tTJSCustomObject::IsInstanceOf(tjs_uint32 flag, const tjs_char *membername, tjs_
 	const tjs_char *classname, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	if (membername) ::krkr_exact_proof::Access(this);
+	if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2118,7 +2082,7 @@ tTJSCustomObject::Operation(tjs_uint32 flag, const tjs_char *membername, tjs_uin
 	tTJSVariant *result, const tTJSVariant *param, iTJSDispatch2 *objthis)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,objthis);
-	::krkr_exact_proof::BeforeClassMutation(this); if (membername) ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); if (membername) ::krkr_exact_proof::AccessFast(this);
 	if(!GetValidity())
 		return TJS_E_INVALIDOBJECT;
 
@@ -2215,9 +2179,9 @@ tTJSCustomObject::NativeInstanceSupport(tjs_uint32 flag, tjs_int32 classid,
 		bool available=false;
 		for (tjs_int i=0; i<TJS_MAX_NATIVE_CLASS; ++i) if (ClassIDs[i]==-1) { available=true; break; }
 		if (!available) return TJS_E_FAIL;
-		::krkr_exact_proof::Access(this);
+		::krkr_exact_proof::AccessFast(this);
 	}
-	if (flag == TJS_NIS_GETINSTANCE && !IsInvalidating) ::krkr_exact_proof::Access(this);
+	if (flag == TJS_NIS_GETINSTANCE && !IsInvalidating) ::krkr_exact_proof::AccessFast(this);
 	if(flag == TJS_NIS_GETINSTANCE)
 	{
 		// search "classid"
@@ -2263,7 +2227,7 @@ tjs_error TJS_INTF_METHOD
 tTJSCustomObject::ClassInstanceInfo(tjs_uint32 flag, tjs_uint num, tTJSVariant *value)
 {
 	::krkr_exact_proof::DispatchHold proofHold(this,nullptr);
-	::krkr_exact_proof::BeforeClassMutation(this); ::krkr_exact_proof::Access(this);
+	::krkr_exact_proof::BeforeClassMutationFast(this); ::krkr_exact_proof::AccessFast(this);
 	switch(flag)
 	{
 	case TJS_CII_ADD:

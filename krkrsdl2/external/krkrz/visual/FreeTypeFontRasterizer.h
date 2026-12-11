@@ -15,7 +15,7 @@ class FreeTypeFontRasterizer : public FontRasterizer {
 
 	tjs_int RefCount;
 	std::unique_ptr<tFreeTypeFace> Face;
-	std::array<std::unique_ptr<tFreeTypeFace>, 2> RecentFaces;
+	std::array<std::unique_ptr<tFreeTypeFace>, 8> RecentFaces;
 	unsigned FaceReuseDepth = 0;
 	class tFreeTypeFace* FaceFallback = nullptr; //!< 選択中フォントに無い字形を既定フォントで引く（Kirikiroid2 と同じ）
 	class tTVPNativeBaseBitmap * LastBitmap;

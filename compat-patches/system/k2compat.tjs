@@ -117,7 +117,7 @@ class KrkrnsScriptMenuItem {
     var owner, command = null, accessible = true;
     var enabled = true, visible = true, radio = false, group = 0;
     var _parent = null, _children, _windowOwner = null, _caption = "";
-    var _childrenView, _childrenValid = false;
+    var children;
     var _checked = false;
     var __krkrnsScriptMenu = true;
     var __krkrnsGameMenuRoot = false;
@@ -129,7 +129,7 @@ class KrkrnsScriptMenuItem {
     function __krkrnsInitializeMenu(owner, caption) {
         this.owner = owner;
         _children = new Array();
-        _childrenView = new Array();
+        children = new Array();
         // The second argument is either the caption or a Window for a root,
         // matching the native MenuItem(actionOwner, caption/window) overload.
         if (typeof(caption) == "Object" && caption !== null) _windowOwner = caption;
@@ -152,15 +152,8 @@ class KrkrnsScriptMenuItem {
     }
     property children_ { getter { return _children; } }
     property window_ { getter { return _windowOwner; } }
-    property children {
-        getter {
-            if (!_childrenValid) {
-                _childrenView.clear();
-                for (var i = 0; i < _children.count; i++) _childrenView.add(_children[i]);
-                _childrenValid = true;
-            }
-            return _childrenView;
-        }
+    function __syncChildren() {
+        children.assign(_children);
     }
     property root {
         getter {
@@ -179,7 +172,7 @@ class KrkrnsScriptMenuItem {
             var siblings = _parent._children;
             siblings.erase(siblings.find(this));
             siblings.insert(v, this);
-            _parent._childrenValid = false;
+            _parent.__syncChildren();
         }
     }
     property checked {
@@ -225,7 +218,7 @@ class KrkrnsScriptMenuItem {
         if (previous !== null && previous !== void) previous.remove(item);
         setChildParent(item, this);
         _children.add(item);
-        _childrenValid = false;
+        __syncChildren();
         return item;
     }
     function validateChild(item) {
@@ -262,7 +255,7 @@ class KrkrnsScriptMenuItem {
         if (index > _children.count) index = _children.count;
         setChildParent(item, this);
         _children.insert(index, item);
-        _childrenValid = false;
+        __syncChildren();
         return item;
     }
     function remove(item) {
@@ -271,7 +264,7 @@ class KrkrnsScriptMenuItem {
         // numeric index left the item in children after clearing its parent.
         if (index >= 0) {
             _children.erase(index);
-            _childrenValid = false;
+            __syncChildren();
             if (item !== void && item !== null && childParent(item) === this)
                 setChildParent(item, null);
         }
@@ -310,16 +303,16 @@ class KrkrnsScriptMenuItem {
             typeof(global.__krkrnsMenuView) == "Object")
             global.__krkrnsMenuClose(_windowOwner);
         if (_parent !== null) _parent.remove(this);
-        var children = _children;
+        var list = _children;
         _children = null; // Finalizers must not create objects from teardown globals.
-        for (var i = 0; i < children.count; i++) {
-            var child = children[i];
+        for (var i = 0; i < list.count; i++) {
+            var child = list[i];
             setChildParent(child, null);
             // Game-provided trees keep their own listeners and lifetime rules.
             // The compatibility root only owns project MenuItem instances.
             if (typeof(child.__krkrnsScriptMenu) != "undefined") invalidate child;
         }
-        children.clear(); _childrenView.clear();
+        list.clear(); children.clear();
         _windowOwner = null;
         // KAG3's derived MenuItem finalizer deletes owner and command before super.
         // Release the reference only when that member still belongs to this item.

@@ -13,6 +13,8 @@
 
 namespace krkr_exact_proof {
 using namespace TJS;
+std::atomic<std::size_t> g_active_count{0};
+std::atomic<bool> g_life_active{false};
 namespace {
 struct CapturedMember {
     ttstr name;
@@ -90,7 +92,10 @@ LifetimeState &Life() {
     if (s) return *s;
     auto *fresh=new LifetimeState;
     LifetimeState *expected=nullptr;
-    if (lifePublished.compare_exchange_strong(expected,fresh,std::memory_order_acq_rel)) return *fresh;
+    if (lifePublished.compare_exchange_strong(expected,fresh,std::memory_order_acq_rel)) {
+        g_life_active.store(true, std::memory_order_release);
+        return *fresh;
+    }
     delete fresh; return *expected;
 }
 
@@ -163,8 +168,10 @@ namespace {
 // Object.DeleteAllMembers and property accessors tens of thousands of times on
 // ordinary objects; those calls must stay a branch, not a lock plus a lookup.
 inline bool CanBePending(iTJSDispatch2 *object) noexcept {
-    return typeid(*object) == typeid(tTJSArrayObject) ||
-           typeid(*object) == typeid(tTJSDictionaryObject);
+    if (typeid(*object) != typeid(tTJSArrayObject) &&
+        typeid(*object) != typeid(tTJSDictionaryObject))
+        return false;
+    return (static_cast<tTJSDispatch *>(object)->GetExactProofFlags() & kFlagPending) != 0;
 }
 bool HoldPending(iTJSDispatch2 *object) {
     if (!object) return false;
@@ -180,7 +187,7 @@ bool HoldPending(iTJSDispatch2 *object) {
     return true;
 }
 }
-DispatchHold::DispatchHold(iTJSDispatch2 *a, iTJSDispatch2 *b) {
+void DispatchHold::InitSlow(iTJSDispatch2 *a, iTJSDispatch2 *b) {
     auto holdExact = [](iTJSDispatch2 *object) {
         if (!object) return false;
         if (typeid(*object)!=typeid(tTJSArrayObject) &&
@@ -202,11 +209,7 @@ DispatchHold::DispatchHold(iTJSDispatch2 *a, iTJSDispatch2 *b) {
         throw;
     }
 }
-bool DispatchHold::ReleaseReceiver() {
-    auto *p=receiver; receiver=nullptr;
-    return !p || p->Release()!=0;
-}
-DispatchHold::~DispatchHold() noexcept(false) {
+void DispatchHold::DestroySlow() noexcept(false) {
     // Release in reverse order, never while holding the registry mutex. During
     // exception unwinding a second destructor exception cannot be propagated.
     auto *b=context; context=nullptr;
@@ -267,6 +270,7 @@ void CaptureFactory(iTJSDispatch2 *factory, bool array) noexcept {
         });
         std::lock_guard<std::recursive_mutex> lock(s->mutex);
         (array ? s->array : s->dictionary) = std::move(candidate);
+        base->SetExactProofFlags(kFlagFactory);
     } catch (...) {
         // Failure must disable the proof rather than change factory creation.
     }
@@ -279,6 +283,8 @@ void ForgetFactory(iTJSDispatch2 *factory) noexcept {
         std::lock_guard<std::recursive_mutex> lock(s->mutex);
         if (s->array.object == factory) s->array = FactorySnapshot{};
         if (s->dictionary.object == factory) s->dictionary = FactorySnapshot{};
+        if (auto *disp = dynamic_cast<tTJSDispatch *>(factory))
+            disp->ClearExactProofFlags(kFlagFactory);
     } catch (...) {}
 }
 
@@ -310,6 +316,7 @@ bool SavePointIndexEnabled() noexcept {
 bool FindPendingSavePointLine(iTJSDispatch2 *object, tjs_int64 point, tjs_int &line) noexcept {
     auto *s = published.load(std::memory_order_acquire);
     if (!s || !object || !s->active.load(std::memory_order_acquire)) return false;
+    if (!CanBePending(object)) return false;
     try {
         std::lock_guard<std::recursive_mutex> lock(s->mutex);
         const auto pos = s->entries.find(object);
@@ -431,7 +438,8 @@ static bool SavePointAccessEnabled(SavePointAccess origin) noexcept {
 SavePointSlotScope::SavePointSlotScope(iTJSDispatch2 *array, tjs_int index,
     SavePointAccess access) noexcept : line(index), origin(access) {
     auto *s = published.load(std::memory_order_acquire);
-    if (!s || !array || line < 0 || typeid(*array) != typeid(tTJSArrayObject)) return;
+    if (!s || !array || line < 0 || typeid(*array) != typeid(tTJSArrayObject) ||
+        !(static_cast<tTJSDispatch *>(array)->GetExactProofFlags() & kFlagPending)) return;
     const bool probe = krkrsdl2_perf_enabled();
     try {
         {
@@ -596,8 +604,11 @@ bool Register(iTJSDispatch2 *object, Callback callback, SavePointLookup savePoin
         if (s->entries.size() >= 8192) { ++s->capped; return false; }
         if (!s->entries.emplace(object, std::move(entry)).second)
             throw std::runtime_error("Duplicate exact-lazy object");
+        if (auto *disp = dynamic_cast<tTJSDispatch *>(object))
+            disp->SetExactProofFlags(kFlagPending);
         ++s->registered;
         s->active.store(s->entries.size(), std::memory_order_release);
+        g_active_count.store(s->entries.size(), std::memory_order_release);
         return true;
     } catch (const std::bad_alloc &) { return false; }
 }
@@ -627,12 +638,16 @@ void Access(iTJSDispatch2 *object) {
         {
             std::lock_guard<std::recursive_mutex> lock(s->mutex);
             auto pos = s->entries.find(object);
-            if (pos != s->entries.end() && pos->second == entry) s->entries.erase(pos);
+            if (pos != s->entries.end() && pos->second == entry) {
+                s->entries.erase(pos);
+                static_cast<tTJSDispatch *>(object)->ClearExactProofFlags(kFlagPending);
+            }
             ++s->expanded;
             ++s->expandCalls;
             s->expandMs += cost;
             if (cost > s->expandMaxMs) s->expandMaxMs = cost;
             s->active.store(s->entries.size(), std::memory_order_release);
+        g_active_count.store(s->entries.size(), std::memory_order_release);
         }
         if (entry->parentProbeLine >= 0 || entry->rowProbeLine >= 0) {
             const bool parent = entry->parentProbeLine >= 0;
@@ -681,8 +696,11 @@ void Forget(iTJSDispatch2 *object) noexcept {
         if (pos != s->entries.end()) {
             removed = std::move(pos->second);
             s->entries.erase(pos);
+            if (auto *disp = dynamic_cast<tTJSDispatch *>(object))
+                disp->ClearExactProofFlags(kFlagPending);
         }
         s->active.store(s->entries.size(), std::memory_order_release);
+        g_active_count.store(s->entries.size(), std::memory_order_release);
         if (s->entries.empty())
             KRKRNS_LOG("[exact-lazy-proof] registered=%llu expanded=%llu capped=%llu live=0 expand-ms=%.1f expand-max-ms=%.1f expand-calls=%llu",
                 static_cast<unsigned long long>(s->registered),

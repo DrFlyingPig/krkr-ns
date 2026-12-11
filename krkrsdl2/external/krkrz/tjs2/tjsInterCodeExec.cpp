@@ -1306,6 +1306,59 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 #ifdef ENABLE_DEBUGGER
 		tjs_int cur_line_no = -1;
 #endif	// ENABLE_DEBUGGER
+#if defined(__SWITCH__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ENABLE_DEBUGGER)
+#define TJS_USE_COMPUTED_GOTO 1
+#endif
+#ifdef TJS_USE_COMPUTED_GOTO
+#define TJS_CG_PROP(x) &&L_##x, &&L_##x##PD, &&L_##x##PI, &&L_##x##P
+		static const void *const kDispatch[] = {
+			&&L_VM_NOP, &&L_VM_CONST, &&L_VM_CP, &&L_VM_CL, &&L_VM_CCL, &&L_VM_TT, &&L_VM_TF,
+			&&L_VM_CEQ, &&L_VM_CDEQ, &&L_VM_CLT, &&L_VM_CGT, &&L_VM_SETF, &&L_VM_SETNF,
+			&&L_VM_LNOT, &&L_VM_NF, &&L_VM_JF, &&L_VM_JNF, &&L_VM_JMP,
+			TJS_CG_PROP(VM_INC),
+			TJS_CG_PROP(VM_DEC),
+			TJS_CG_PROP(VM_LOR),
+			TJS_CG_PROP(VM_LAND),
+			TJS_CG_PROP(VM_BOR),
+			TJS_CG_PROP(VM_BXOR),
+			TJS_CG_PROP(VM_BAND),
+			TJS_CG_PROP(VM_SAR),
+			TJS_CG_PROP(VM_SAL),
+			TJS_CG_PROP(VM_SR),
+			TJS_CG_PROP(VM_ADD),
+			TJS_CG_PROP(VM_SUB),
+			TJS_CG_PROP(VM_MOD),
+			TJS_CG_PROP(VM_DIV),
+			TJS_CG_PROP(VM_IDIV),
+			TJS_CG_PROP(VM_MUL),
+			&&L_VM_BNOT, &&L_VM_TYPEOF, &&L_VM_TYPEOFD, &&L_VM_TYPEOFI, &&L_VM_EVAL, &&L_VM_EEXP, &&L_VM_CHKINS,
+			&&L_VM_ASC, &&L_VM_CHR, &&L_VM_NUM, &&L_VM_CHS, &&L_VM_INV, &&L_VM_CHKINV,
+			&&L_VM_INT, &&L_VM_REAL, &&L_VM_STR, &&L_VM_OCTET,
+			&&L_VM_CALL, &&L_VM_CALLD, &&L_VM_CALLI, &&L_VM_NEW,
+			&&L_VM_GPD, &&L_VM_SPD, &&L_VM_SPDE, &&L_VM_SPDEH, &&L_VM_GPI, &&L_VM_SPI, &&L_VM_SPIE,
+			&&L_VM_GPDS, &&L_VM_SPDS, &&L_VM_GPIS, &&L_VM_SPIS, &&L_VM_SETP, &&L_VM_GETP,
+			&&L_VM_DELD, &&L_VM_DELI, &&L_VM_SRV, &&L_VM_RET, &&L_VM_ENTRY, &&L_VM_EXTRY, &&L_VM_THROW,
+			&&L_VM_CHGTHIS, &&L_VM_GLOBAL, &&L_VM_ADDCI, &&L_VM_REGMEMBER, &&L_VM_DEBUGGER,
+			&&L_VM_CHKIN,
+		};
+#undef TJS_CG_PROP
+		static_assert(sizeof(kDispatch) / sizeof(kDispatch[0]) == __VM_LAST, "VM dispatch table size mismatch");
+#define VM_DISPATCH() do { \
+			const tjs_int32 vm_op = *code; \
+			if (__builtin_expect(opcodeHistogram, 0)) ++VMHistogram[vm_op]; \
+			codesave = code; \
+			if (__builtin_expect(static_cast<tjs_uint32>(vm_op) >= static_cast<tjs_uint32>(__VM_LAST), 0)) \
+				ThrowInvalidVMCode(); \
+			goto *kDispatch[vm_op]; \
+		} while (0)
+#define VM_CASE_IMPL(x) L_##x
+#define VM_CASE(x) VM_CASE_IMPL(x)
+#define VM_NEXT VM_DISPATCH()
+		VM_DISPATCH();
+		{
+#else
+#define VM_CASE(x) case x
+#define VM_NEXT break
 		while(true)
 		{
 #ifdef __SWITCH__
@@ -1323,92 +1376,93 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 			codesave = code;
 			switch(*code)
 			{
-			case VM_NOP:
+#endif
+			VM_CASE(VM_NOP):
 				code ++;
-				break;
+				VM_NEXT;
 
-			case VM_CONST:
+			VM_CASE(VM_CONST):
 				TJS_GET_VM_REG(ra, code[1]).CopyRef(TJS_GET_VM_REG(da, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CP:
+			VM_CASE(VM_CP):
 				TJS_GET_VM_REG(ra, code[1]).CopyRef(TJS_GET_VM_REG(ra, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CL:
+			VM_CASE(VM_CL):
 				TJS_GET_VM_REG(ra, code[1]).Clear();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CCL:
+			VM_CASE(VM_CCL):
 				ContinuousClear(ra, code);
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_TT:
+			VM_CASE(VM_TT):
 				flag = TJS_GET_VM_REG(ra, code[1]).operator bool();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_TF:
+			VM_CASE(VM_TF):
 				flag = !(TJS_GET_VM_REG(ra, code[1]).operator bool());
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CEQ:
+			VM_CASE(VM_CEQ):
 				flag = TJS_GET_VM_REG(ra, code[1]).NormalCompare(
 					TJS_GET_VM_REG(ra, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CDEQ:
+			VM_CASE(VM_CDEQ):
 				flag = TJS_GET_VM_REG(ra, code[1]).DiscernCompare(
 					TJS_GET_VM_REG(ra, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CLT:
+			VM_CASE(VM_CLT):
 				flag = TJS_GET_VM_REG(ra, code[1]).GreaterThan(
 					TJS_GET_VM_REG(ra, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CGT:
+			VM_CASE(VM_CGT):
 				flag = TJS_GET_VM_REG(ra, code[1]).LittlerThan(
 					TJS_GET_VM_REG(ra, code[2]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_SETF:
+			VM_CASE(VM_SETF):
 				TJS_GET_VM_REG(ra, code[1]) = flag;
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_SETNF:
+			VM_CASE(VM_SETNF):
 				TJS_GET_VM_REG(ra, code[1]) = !flag;
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_LNOT:
+			VM_CASE(VM_LNOT):
 				TJS_GET_VM_REG(ra, code[1]).logicalnot();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_NF:
+			VM_CASE(VM_NF):
 				flag = !flag;
 				code ++;
-				break;
+				VM_NEXT;
 
-			case VM_JF:
+			VM_CASE(VM_JF):
 				if(flag)
 					TJS_ADD_VM_CODE_ADDR(code, code[1]);
 				else
 					code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_JNF:
+			VM_CASE(VM_JNF):
 				if(!flag)
 					TJS_ADD_VM_CODE_ADDR(code, code[1]);
 				else
@@ -1424,69 +1478,69 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 #endif
 					code += 2;
 				}
-				break;
+				VM_NEXT;
 
-			case VM_JMP:
+			VM_CASE(VM_JMP):
 				TJS_ADD_VM_CODE_ADDR(code, code[1]);
-				break;
+				VM_NEXT;
 
-			case VM_INC:
+			VM_CASE(VM_INC):
 				TJS_GET_VM_REG(ra, code[1]).increment();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_INCPD:
+			VM_CASE(VM_INCPD):
 				OperatePropertyDirect0(ra, code, TJS_OP_INC);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_INCPI:
+			VM_CASE(VM_INCPI):
 				OperatePropertyIndirect0(ra, code, TJS_OP_INC);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_INCP:
+			VM_CASE(VM_INCP):
 				OperateProperty0(ra, code, TJS_OP_INC);
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_DEC:
+			VM_CASE(VM_DEC):
 				TJS_GET_VM_REG(ra, code[1]).decrement();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_DECPD:
+			VM_CASE(VM_DECPD):
 				OperatePropertyDirect0(ra, code, TJS_OP_DEC);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_DECPI:
+			VM_CASE(VM_DECPI):
 				OperatePropertyIndirect0(ra, code, TJS_OP_DEC);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_DECP:
+			VM_CASE(VM_DECP):
 				OperateProperty0(ra, code, TJS_OP_DEC);
 				code += 3;
-				break;
+				VM_NEXT;
 
 #define TJS_DEF_VM_P(vmcode, rope) \
-			case VM_##vmcode: \
+			VM_CASE(VM_##vmcode): \
 				TJS_GET_VM_REG(ra, code[1]).rope(TJS_GET_VM_REG(ra, code[2])); \
 				code += 3; \
-				break; \
-			case VM_##vmcode##PD: \
+				VM_NEXT; \
+			VM_CASE(VM_##vmcode##PD): \
 				OperatePropertyDirect(ra, code, TJS_OP_##vmcode); \
 				code += 5; \
-				break; \
-			case VM_##vmcode##PI: \
+				VM_NEXT; \
+			VM_CASE(VM_##vmcode##PI): \
 				OperatePropertyIndirect(ra, code, TJS_OP_##vmcode); \
 				code += 5; \
-				break; \
-			case VM_##vmcode##P: \
+				VM_NEXT; \
+			VM_CASE(VM_##vmcode##P): \
 				OperateProperty(ra, code, TJS_OP_##vmcode); \
 				code += 4; \
-				break
+				VM_NEXT
 
 				TJS_DEF_VM_P(LOR, logicalorequal);
 				TJS_DEF_VM_P(LAND, logicalandequal);
@@ -1505,113 +1559,113 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 
 #undef TJS_DEF_VM_P
 
-			case VM_BNOT:
+			VM_CASE(VM_BNOT):
 				TJS_GET_VM_REG(ra, code[1]).bitnot();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_ASC:
+			VM_CASE(VM_ASC):
 				CharacterCodeOf(TJS_GET_VM_REG(ra, code[1]));
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CHR:
+			VM_CASE(VM_CHR):
 				CharacterCodeFrom(TJS_GET_VM_REG(ra, code[1]));
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_NUM:
+			VM_CASE(VM_NUM):
 				TJS_GET_VM_REG(ra, code[1]).tonumber();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CHS:
+			VM_CASE(VM_CHS):
 				TJS_GET_VM_REG(ra, code[1]).changesign();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_INV:
+			VM_CASE(VM_INV):
 				TJS_GET_VM_REG(ra, code[1]) =
 					TJS_GET_VM_REG(ra, code[1]).Type() != tvtObject ? false :
 					(TJS_GET_VM_REG(ra, code[1]).AsObjectClosureNoAddRef().Invalidate(0,
 					NULL, NULL, ra[-1].AsObjectNoAddRef()) == TJS_S_TRUE);
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CHKINV:
+			VM_CASE(VM_CHKINV):
 				TJS_GET_VM_REG(ra, code[1]) =
 					TJS_GET_VM_REG(ra, code[1]).Type() != tvtObject ? true :
 					TJSIsObjectValid(TJS_GET_VM_REG(ra, code[1]).AsObjectClosureNoAddRef().IsValid(0,
 					NULL, NULL, ra[-1].AsObjectNoAddRef()));
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_INT:
+			VM_CASE(VM_INT):
 				TJS_GET_VM_REG(ra, code[1]).ToInteger();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_REAL:
+			VM_CASE(VM_REAL):
 				TJS_GET_VM_REG(ra, code[1]).ToReal();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_STR:
+			VM_CASE(VM_STR):
 				TJS_GET_VM_REG(ra, code[1]).ToString();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_OCTET:
+			VM_CASE(VM_OCTET):
 				TJS_GET_VM_REG(ra, code[1]).ToOctet();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_TYPEOF:
+			VM_CASE(VM_TYPEOF):
 				TypeOf(TJS_GET_VM_REG(ra, code[1]));
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_TYPEOFD:
+			VM_CASE(VM_TYPEOFD):
 				TypeOfMemberDirect(ra, code, TJS_MEMBERMUSTEXIST);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_TYPEOFI:
+			VM_CASE(VM_TYPEOFI):
 				TypeOfMemberIndirect(ra, code, TJS_MEMBERMUSTEXIST);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_EVAL:
+			VM_CASE(VM_EVAL):
 				Eval(TJS_GET_VM_REG(ra, code[1]),
 					TJSEvalOperatorIsOnGlobal ? NULL : ra[-1].AsObjectNoAddRef(),
 					true);
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_EEXP:
+			VM_CASE(VM_EEXP):
 				Eval(TJS_GET_VM_REG(ra, code[1]),
 					TJSEvalOperatorIsOnGlobal ? NULL : ra[-1].AsObjectNoAddRef(),
 					false);
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_CHKINS:
+			VM_CASE(VM_CHKINS):
 				InstanceOf(TJS_GET_VM_REG(ra, code[2]),
 					TJS_GET_VM_REG(ra, code[1]));
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CHKIN:
+			VM_CASE(VM_CHKIN):
 				InMember( TJS_GET_VM_REG( ra, code[1] ), TJS_GET_VM_REG( ra, code[2] ) );
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_CALL:
-			case VM_NEW:
+			VM_CASE(VM_CALL):
+			VM_CASE(VM_NEW):
 				code += CallFunction(ra, code, args, numargs);
-				break;
+				VM_NEXT;
 
-			case VM_CALLD:
+			VM_CASE(VM_CALLD):
 #if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
 				if (traceSavePoint && code == CodeArea + 149) ++savePointReads;
 				if (senrenSavePointJump && code == CodeArea + 149 && savePointRows.Type() == tvtObject)
@@ -1622,7 +1676,7 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 					code += CallFunctionDirect(ra, code, args, numargs);
 					savePointRows.Clear();
 					savePointMethod.Clear();
-					break;
+					VM_NEXT;
 				}
 				if (code == senrenPlayRead)
 				{
@@ -1639,7 +1693,7 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 								static_cast<tjs_int>(index.AsInteger()), play);
 							SavePointGetLineCall getLine(method.AsObjectNoAddRef(), owner, play);
 							code += CallFunctionDirect(ra, code, args, numargs);
-							break;
+							VM_NEXT;
 						}
 					}
 				}
@@ -1666,17 +1720,17 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 						static_cast<long long>(point), static_cast<long long>(target),
 						stateLabel, savePointReads, Ms(scanStart - hintStart).count(),
 						Ms(restoreStart - scanStart).count(), Ms(restoreEnd - restoreStart).count());
-					break;
+					VM_NEXT;
 				}
 #endif
 				code += CallFunctionDirect(ra, code, args, numargs);
-				break;
+				VM_NEXT;
 
-			case VM_CALLI:
+			VM_CASE(VM_CALLI):
 				code += CallFunctionIndirect(ra, code, args, numargs);
-				break;
+				VM_NEXT;
 
-			case VM_GPD:
+			VM_CASE(VM_GPD):
 #if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
 				if (enteredSavePointGetLine && code == CodeArea + 21 &&
 					SavePointGetLine->Access == ::krkr_exact_proof::SavePointAccess::Play)
@@ -1684,39 +1738,39 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 					::krkr_exact_proof::SavePointNamedLookupScope namedLookup;
 					GetPropertyDirect(ra, code, 0);
 					code += 4;
-					break;
+					VM_NEXT;
 				}
 #endif
 				GetPropertyDirect(ra, code, 0);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_GPDS:
+			VM_CASE(VM_GPDS):
 				GetPropertyDirect(ra, code, TJS_IGNOREPROP);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPD:
+			VM_CASE(VM_SPD):
 				SetPropertyDirect(ra, code, 0);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPDE:
+			VM_CASE(VM_SPDE):
 				SetPropertyDirect(ra, code, TJS_MEMBERENSURE);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPDEH:
+			VM_CASE(VM_SPDEH):
 				SetPropertyDirect(ra, code, TJS_MEMBERENSURE|TJS_HIDDENMEMBER);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPDS:
+			VM_CASE(VM_SPDS):
 				SetPropertyDirect(ra, code, TJS_MEMBERENSURE|TJS_IGNOREPROP);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_GPI:
+			VM_CASE(VM_GPI):
 #if defined(__SWITCH__) && defined(KRKRSDL2_ENABLE_PSBFILE) && defined(KRKRSDL2_ENABLE_ASYNC_IMAGE_LOAD)
 				if (enteredSavePointGetLine && code == CodeArea + 33)
 				{
@@ -1743,59 +1797,59 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 							static_cast<int>(line), early,
 							std::chrono::duration<double, std::milli>(SavePointClock::now() - start).count());
 					code += 4;
-					break;
+					VM_NEXT;
 				}
 #endif
 				GetPropertyIndirect(ra, code, 0);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_GPIS:
+			VM_CASE(VM_GPIS):
 				GetPropertyIndirect(ra, code, TJS_IGNOREPROP);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPI:
+			VM_CASE(VM_SPI):
 				SetPropertyIndirect(ra, code, 0);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPIE:
+			VM_CASE(VM_SPIE):
 				SetPropertyIndirect(ra, code, TJS_MEMBERENSURE);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SPIS:
+			VM_CASE(VM_SPIS):
 				SetPropertyIndirect(ra, code, TJS_MEMBERENSURE|TJS_IGNOREPROP);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_GETP:
+			VM_CASE(VM_GETP):
 				GetProperty(ra, code);
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_SETP:
+			VM_CASE(VM_SETP):
 				SetProperty(ra, code);
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_DELD:
+			VM_CASE(VM_DELD):
 				DeleteMemberDirect(ra, code);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_DELI:
+			VM_CASE(VM_DELI):
 				DeleteMemberIndirect(ra, code);
 				code += 4;
-				break;
+				VM_NEXT;
 
-			case VM_SRV:
+			VM_CASE(VM_SRV):
 				if(result) result->CopyRef(TJS_GET_VM_REG(ra, code[1]));
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_RET:
+			VM_CASE(VM_RET):
 #ifdef ENABLE_DEBUGGER
 				if( is_enable_debugger ) {
 					TJSDebuggerHook( DBGHOOK_PREV_RETURN, Block->GetName(), cur_line_no, this );
@@ -1804,16 +1858,16 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 #endif	// ENABLE_DEBUGGER
 				return (tjs_int)(code+1-CodeArea);
 
-			case VM_ENTRY:
+			VM_CASE(VM_ENTRY):
 				code = CodeArea + ExecuteCodeInTryBlock(ra, (tjs_int)(code-CodeArea + 3), args,
 					numargs, result, (tjs_int)(TJS_FROM_VM_CODE_ADDR(code[1])+code-CodeArea),
 					TJS_FROM_VM_REG_ADDR(code[2]));
-				break;
+				VM_NEXT;
 
-			case VM_EXTRY:
+			VM_CASE(VM_EXTRY):
 				return (tjs_int)(code+1-CodeArea);  // same as ret
 
-			case VM_THROW:
+			VM_CASE(VM_THROW):
 #ifdef ENABLE_DEBUGGER
 				if( is_enable_debugger ) {
 					TJSDebuggerHook( DBGHOOK_PREV_EXCEPT, Block->GetName(), cur_line_no, this );
@@ -1823,30 +1877,30 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				ThrowScriptException(TJS_GET_VM_REG(ra, code[1]),
 					Block, CodePosToSrcPos((tjs_int)(code-CodeArea)));
 				code += 2; // actually here not proceed...
-				break;
+				VM_NEXT;
 
-			case VM_CHGTHIS:
+			VM_CASE(VM_CHGTHIS):
 				TJS_GET_VM_REG(ra, code[1]).ChangeClosureObjThis(
 					TJS_GET_VM_REG(ra, code[2]).AsObjectNoAddRef());
 				code += 3;
-				break;
+				VM_NEXT;
 
-			case VM_GLOBAL:
+			VM_CASE(VM_GLOBAL):
 				TJS_GET_VM_REG(ra, code[1]) = Block->GetTJS()->GetGlobalNoAddRef();
 				code += 2;
-				break;
+				VM_NEXT;
 
-			case VM_ADDCI:
+			VM_CASE(VM_ADDCI):
 				AddClassInstanceInfo(ra, code);
 				code+=3;
-				break;
+				VM_NEXT;
 
-			case VM_REGMEMBER:
+			VM_CASE(VM_REGMEMBER):
 				RegisterObjectMember(ra[-1].AsObjectNoAddRef());
 				code ++;
-				break;
+				VM_NEXT;
 
-			case VM_DEBUGGER:
+			VM_CASE(VM_DEBUGGER):
 #ifdef ENABLE_DEBUGGER
 				if( is_enable_debugger ) {
 					TJSDebuggerHook( DBGHOOK_PREV_BREAK, Block->GetName(), cur_line_no, this );
@@ -1856,12 +1910,21 @@ tjs_int tTJSInterCodeContext::ExecuteCode(tTJSVariant *ra_org, tjs_int startip,
 				TJSNativeDebuggerBreak();
 #endif	// ENABLE_DEBUGGER
 				code ++;
-				break;
+				VM_NEXT;
 
+#ifndef TJS_USE_COMPUTED_GOTO
 			default:
 				ThrowInvalidVMCode();
 			}
 		}
+#else
+		}
+#undef VM_CASE_IMPL
+#undef VM_DISPATCH
+#undef TJS_USE_COMPUTED_GOTO
+#endif
+#undef VM_CASE
+#undef VM_NEXT
 	}
 	catch(eTJSSilent &e)
 	{
