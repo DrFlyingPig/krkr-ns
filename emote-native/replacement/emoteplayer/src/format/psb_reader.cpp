@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -147,6 +148,35 @@ Status ParseHeader(const Buffer& buffer, const PsbReadOptions& options, Header& 
         return Status::Error(Code::Unsupported, "PSB is ciphered; EMote cipher is not implemented");
     }
     return Status::Success();
+}
+
+// Some script callbacks prepare the original PSB header through byte 43
+// even on v4. The old reader skipped unavailable extra chunks. Only recover
+// the two physically present, empty tables and keep normal range checks for
+// every resource, including any unexpected reference to an extra chunk.
+void ResolveEmptyExtraTables(const Buffer& buffer, ByteView before, Header& h) {
+    if (before.size != 56 || !before.data || h.version != 4 || h.encrypt != 1 ||
+        h.offset_extra_offsets <= buffer.size || h.offset_extra_lengths <= buffer.size ||
+        h.offset_extra_data <= buffer.size) return;
+    // ParseHeader has already checked the current v4 signature and length.
+    if (std::memcmp(before.data, buffer.data, 8) != 0 ||
+        std::memcmp(before.data + 8, buffer.data + 8, 32) == 0 ||
+        std::memcmp(before.data + 44, buffer.data + 44, 12) != 0) return;
+
+    constexpr std::uint8_t empty_tables[] = {0x0d, 0, 0x0d, 0x0d, 0, 0x0d};
+    const auto offsets = h.offset_chunk_offsets;
+    if (h.offset_encrypt != 56 || h.offset_names != 56 ||
+        h.offset_entries <= h.offset_names || h.offset_strings <= h.offset_entries ||
+        h.offset_strings_data <= h.offset_strings ||
+        offsets <= std::uint64_t(h.offset_strings_data) + sizeof(empty_tables) ||
+        h.offset_chunk_lengths <= offsets || h.offset_chunk_data <= h.offset_chunk_lengths ||
+        h.offset_chunk_data >= buffer.size || buffer.data[h.offset_entries] != kObjects ||
+        std::memcmp(buffer.data + offsets - sizeof(empty_tables), empty_tables, sizeof(empty_tables)) != 0)
+        return;
+
+    h.offset_extra_offsets = offsets - 6;
+    h.offset_extra_lengths = offsets - 3;
+    h.offset_extra_data = offsets;
 }
 
 Status VerifyHeaderOffsets(const Buffer& buffer, const Header& header) {
@@ -514,6 +544,7 @@ Result<PsbDocument> PsbReader::Parse(const ByteSource& source, const PsbReadOpti
     Status status = ParseHeader(buffer, options, header);
     if (!status.ok()) return Result<PsbDocument>::Error(status.code, status.message);
     if (options.verify_structure) {
+        ResolveEmptyExtraTables(buffer, options.header_before_callback, header);
         status = VerifyHeaderOffsets(buffer, header);
         if (!status.ok()) return Result<PsbDocument>::Error(status.code, status.message);
     }

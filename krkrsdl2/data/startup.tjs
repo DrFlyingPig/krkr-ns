@@ -1653,6 +1653,7 @@ function drawLaunching() {
 }
 function performLaunch() {
     var game = currentGame();
+    var handingOff = false;
     try {
         ensureGameFiles(game);
         if (game == null || game.entry < 0 || !isXP3(game.files[game.entry])) {
@@ -1664,7 +1665,9 @@ function performLaunch() {
         Debug.message("[launcher] launch: " + game.folder + "/" + game.files[selectedFile]);
         // The game needs the memory these surfaces hold (see releaseLauncherArt).
         releaseLauncherArt();
+        handingOff = true;
         if (!Storages.launchXP3(game.folder, game.files[selectedFile], launcherWindow)) {
+            handingOff = false;
             launching = false; memoryOk = false;
             buildLauncherArt();
             statusText = "请按住 R 从游戏进入 HBMenu，再打开启动器。";
@@ -1672,9 +1675,12 @@ function performLaunch() {
         }
     } catch (e) {
         launching = false;
-        buildLauncherArt();
         statusText = "启动失败：" + e.message;
         Debug.message("[launcher] failed: " + e.message);
+        // Native launch already released our window and requested a fresh
+        // launcher on failure. Never create layers on its old owner.
+        if (handingOff) return;
+        buildLauncherArt();
         redraw();
     }
 }

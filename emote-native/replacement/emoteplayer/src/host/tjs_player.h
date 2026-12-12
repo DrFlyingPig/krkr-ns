@@ -123,7 +123,7 @@ public:
     void set_motion(tTJSString motion);
     tTJSString get_chara();
     void set_chara(tTJSString chara);
-    int get_loopTime() { return 0; }
+    int get_loopTime();
     void set_loopTime(int) {}
     tTJSVariant get_variableKeys();
     void set_variableKeys(tTJSVariant) {}
@@ -137,11 +137,12 @@ public:
     tTJSVariant serialize() { return tTJSVariant(); }
     void unserialize(tTJSVariant) {}
 
-    // Legacy no-ops kept so existing scripts keep resolving their calls.
-    void initPhysics(tTJSVariant) {}
     void assign(iTJSDispatch2* other);
     void skip();
-    void skipToSync() {}
+    void skipToSync();
+
+    // Legacy no-ops kept so existing scripts keep resolving their calls.
+    void initPhysics(tTJSVariant) {}
     void pass() {}
     bool getTimelinePlaying(tTJSString) { return false; }
     bool getLoopTimeline(tTJSString) { return false; }
@@ -186,7 +187,9 @@ private:
     bool playing_ = false;
     bool allplaying_ = false;
     bool finite_graph_ = true;
-    bool loop_ = true;
+    // Loop start in motion ticks. A negative value denotes a one-shot root.
+    float loop_time_ = 0.0f;
+    bool loop_time_reported_ = false;
     double duration_ms_ = 0.0;
     float speed_ = 1.0f;
     float opacity_ = 1.0f;

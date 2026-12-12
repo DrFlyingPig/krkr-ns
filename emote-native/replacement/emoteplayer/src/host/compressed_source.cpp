@@ -1,4 +1,5 @@
 #include "compressed_source.h"
+#include "../format/psb_details.h"
 
 #include <cstdint>
 #include <cstring>
@@ -162,10 +163,10 @@ Result<std::vector<std::uint8_t>> ExpandLzfs(const std::vector<std::uint8_t>& by
 
 Result<std::vector<std::uint8_t>> ExpandCompressed(std::vector<std::uint8_t> bytes) {
     using ResultT = Result<std::vector<std::uint8_t>>;
-    if (bytes.size() >= 3 && std::memcmp(bytes.data(), "MDF", 3) == 0) {
-        if (bytes.size() < 8) {
-            return ResultT::Error(Code::Parse, "MDF header is truncated");
-        }
+    if (bytes.size() >= 3 && bytes.size() < 8 && std::memcmp(bytes.data(), "MDF", 3) == 0) {
+        return ResultT::Error(Code::Parse, "MDF header is truncated");
+    }
+    if (format_detail::HasMdfHeader({bytes.data(), bytes.size()})) {
 #if defined(EMOTEPLAYER_HAVE_ZLIB)
         const std::uint32_t expected = static_cast<std::uint32_t>(bytes[4]) |
                                        (static_cast<std::uint32_t>(bytes[5]) << 8) |

@@ -4,6 +4,7 @@
 #include "emoteplayer/types.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace emoteplayer {
 
@@ -16,6 +17,38 @@ struct Surface {
     std::uint64_t generation = 0;
     bool flipped = true; // GL bottom-up rows
     Rect damage{};
+};
+
+// Storage retained by a host that captures the result of Draw() for later use.
+// A nonzero tile_width means tightly packed vertical strips from left to right.
+// Each strip has its own row stride and the last one can be narrower.
+struct CapturedFrame {
+    std::vector<std::uint8_t> rgba;
+    Rect dst_rect{};
+    int width = 0;
+    int height = 0;
+    int tile_width = 0;
+    bool bottom_up = true;
+    bool is_delta = false;
+    bool is_bgra = false;
+    Surface surface{};
+    std::uint64_t generation = 0;
+    bool has_pixels = false;
+    bool has_surface = false;
+
+    void PublishPixels(const Rect& rect, bool flipped, bool delta, bool bgra, int tile = 0) noexcept {
+        dst_rect = rect;
+        width = rect.w;
+        height = rect.h;
+        tile_width = tile;
+        bottom_up = flipped;
+        is_delta = delta;
+        is_bgra = bgra;
+        surface = Surface{};
+        has_surface = false;
+        has_pixels = true;
+        ++generation;
+    }
 };
 
 class SurfaceSink {
@@ -35,6 +68,10 @@ public:
     // bytes: the runtime then reads the target back once per frame and calls
     // PresentPixels() instead of Present(). A GPU-direct sink leaves this false.
     virtual bool needs_cpu_pixels() const { return false; }
+
+    // Optional alternative to PresentPixelsDelta. The renderer swaps completed
+    // pixels into this frame only on success. The sink must accept tiled rows.
+    virtual CapturedFrame* cpu_capture() { return nullptr; }
 
     // Publishes a CPU copy of the frame. ottom_up is true when pixel row 0
     // of the buffer is the bottom row (GL read order). Default: unsupported.

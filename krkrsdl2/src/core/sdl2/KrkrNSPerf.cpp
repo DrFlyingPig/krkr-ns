@@ -39,7 +39,9 @@ const char* const names[] = {"graphic-load", "image-decode", "xp3-read", "disk-r
     "graphic-cache-hit", "graphic-cache-store", "graphic-meta-dict",
     "gpu-canvas-upload-flip", "gpu-canvas-upload-region",
     "emote-file-load", "emote-build-tree", "emote-script-root", "emote-decode-icon",
-    "font-measure", "font-apply", "font-face-create", "font-glyph-cache-miss"};
+    "font-measure", "font-apply", "font-face-create", "font-glyph-cache-miss",
+    "webp-decode", "emote-runtime-init",
+    "bmp-save", "struct-save", "archive-image-hit", "archive-image-store"};
 static_assert(sizeof(names) / sizeof(names[0]) == OpCount, "Every operation needs a report name");
 struct Record
 {

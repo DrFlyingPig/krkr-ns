@@ -10,6 +10,7 @@
 #include "CharacterSet.h"
 #include "LayerIntf.h"
 #include "KrkrNSLog.h"
+#include "KrkrNSPerf.h"
 #include "KrkrNSProf.h"
 #include "KrkrNSResourcePolicy.h"
 #include "MsgIntf.h"
@@ -24,6 +25,7 @@ extern volatile bool krkrsdl2_engine_teardown_active;
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -196,6 +198,11 @@ TjsResourceManager::TjsResourceManager(iTJSDispatch2* window, tjs_int seed)
 TjsResourceManager::~TjsResourceManager() = default;
 
 tTJSVariant TjsResourceManager::load(tTJSString path) {
+    // A cache hit still constructs a fresh script-visible tree.
+    const auto scriptRoot = [](const PsbValue& root) {
+        KrkrNSPerfScope perf(KrkrNSPerfOp::EmoteScriptRoot);
+        return PsbValueToTjsVariant(root);
+    };
     const tTJSString storage_path = NormalizePath(path);
     const std::string raw = Utf8(storage_path);
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
@@ -204,17 +211,19 @@ tTJSVariant TjsResourceManager::load(tTJSString path) {
             Entry existing = std::move(*it);
             entries_.erase(it);
             entries_.push_back(std::move(existing));
-            return PsbValueToTjsVariant(entries_.back().loaded->root);
+            return scriptRoot(entries_.back().loaded->root);
         }
     }
 
     if (std::shared_ptr<LoadedModel> cached = ModelCache().Find(raw)) {
         entries_.push_back(Entry{raw, cached});
-        return PsbValueToTjsVariant(cached->root);
+        return scriptRoot(cached->root);
     }
 
     const auto callback_generation = ModelCallbackGeneration;
+    KrkrNSPerfScope fileLoad(KrkrNSPerfOp::EmoteFileLoad);
     Result<LoadedModel> loaded = LoadModelFromTjs(storage_path, ModelCallback());
+    fileLoad.Finish();
     if (!loaded.ok()) {
         KRKRNS_LOG("[native-emote] load failed path=%s code=%d msg=%s",
                    raw.c_str(), static_cast<int>(loaded.status.code), loaded.status.message);
@@ -228,7 +237,7 @@ tTJSVariant TjsResourceManager::load(tTJSString path) {
                shared->model.icons.size());
     if (callback_generation == ModelCallbackGeneration) ModelCache().Put(raw, shared);
     entries_.push_back(Entry{raw, shared});
-    return PsbValueToTjsVariant(shared->root);
+    return scriptRoot(shared->root);
 }
 
 void TjsResourceManager::unload(tTJSString path) {
@@ -327,6 +336,7 @@ Status TjsPlayer::EnsureRuntime(const std::shared_ptr<LoadedModel>& target_model
     if (runtime_ && loaded_model_.get() == target_model.get()) {
         return Status::Success();
     }
+    KrkrNSPerfScope init(KrkrNSPerfOp::EmoteRuntimeInit);
     DestroyRuntime();
     loaded_model_ = target_model;
     model_ = &loaded_model_->model;
@@ -477,13 +487,9 @@ void TjsPlayer::play(tTJSString name, int flag) {
     // loop_time < 0 plays the root motion once; loop_time >= 0 loops it.
     // Even when root loop_time < 0, nested looping child motions (e.g. sd001 bg/riku2)
     // keep allplaying_ true and must keep ticking past root duration_ms_.
-    loop_ = match.motion->loop_time >= 0.0f;
-    finite_graph_ = IsFiniteMotionGraph(match.loaded->model, *match.motion);
     float end_ticks = match.motion->sync_time;
     if (end_ticks <= 0.0f) end_ticks = match.motion->self_sync_time;
     if (end_ticks <= 0.0f) end_ticks = match.motion->last_time;
-    duration_ms_ = static_cast<double>(end_ticks) * 20.0;
-
     const Status ensure = EnsureRuntime(match.loaded);
     if (!ensure.ok()) {
         KRKRNS_LOG("[native-emote] play runtime failed code=%d msg=%s",
@@ -493,7 +499,7 @@ void TjsPlayer::play(tTJSString name, int flag) {
     object_ = match.object->name;
     motion_ = requested;
     RestoreVariables();
-    const Status started = runtime_->PlayMotion(object_, motion_, loop_, speed_);
+    const Status started = runtime_->PlayMotion(object_, motion_, match.motion->loop_time >= 0.0f, speed_);
     if (!started.ok()) {
         KRKRNS_LOG("[native-emote] play motion failed object=%s motion=%s code=%d msg=%s",
                    object_.c_str(), motion_.c_str(), static_cast<int>(started.code),
@@ -502,13 +508,32 @@ void TjsPlayer::play(tTJSString name, int flag) {
         allplaying_ = false;
         return;
     }
+    loop_time_ = match.motion->loop_time;
+    loop_time_reported_ = false;
+    finite_graph_ = IsFiniteMotionGraph(match.loaded->model, *match.motion);
+    duration_ms_ = static_cast<double>(end_ticks) * 20.0;
     playing_ = true;
     allplaying_ = true;
     tick_ms_ = 0.0;
     ApplyStage();
     KRKRNS_LOG("[native-emote] play ok object=%s motion=%s loop=%d finite=%d dur=%.0fms",
-               object_.c_str(), motion_.c_str(), loop_ ? 1 : 0, finite_graph_ ? 1 : 0,
+               object_.c_str(), motion_.c_str(), loop_time_ >= 0.0f ? 1 : 0, finite_graph_ ? 1 : 0,
                duration_ms_);
+}
+
+int TjsPlayer::get_loopTime() {
+    // KAG's canSync() checks loopTime < 0 before waiting for a one-shot.
+    // Keep the integer property and the selected motion's loop start.
+    int value = 0;
+    if (loop_time_ < 0.0f) value = -1;
+    else if (loop_time_ > 0.0f)
+        value = static_cast<int>((std::min)(double(loop_time_), double((std::numeric_limits<int>::max)())));
+    if (!loop_time_reported_ && krkrsdl2_perf_enabled()) {
+        loop_time_reported_ = true;
+        KRKRNS_LOG_DEFERRED("[native-emote] loopTime motion=%s value=%d playing=%d tick=%.0f",
+                            motion_.c_str(), value, int(playing_), tick_ms_);
+    }
+    return value;
 }
 
 void TjsPlayer::stop() {
@@ -518,10 +543,20 @@ void TjsPlayer::stop() {
 }
 
 void TjsPlayer::skip() {
-    if (!playing_ || !runtime_) return;
-    if (!loop_ && duration_ms_ > tick_ms_) {
-        progress(duration_ms_ - tick_ms_);
-    }
+    // The same completion target as normal playback. A single progress()
+    // would truncate any remaining interval longer than one second.
+    skipToSync();
+}
+
+void TjsPlayer::skipToSync() {
+    if (!runtime_ || !playing_ || loop_time_ >= 0.0f || !(duration_ms_ > tick_ms_)) return;
+    // KAG can stop after just one more millisecond. Seek to the selected
+    // motion's sync pose now, before any trailing empty frames. The tick
+    // setter also invalidates draw reuse and keeps looping children active.
+    const double previous = tick_ms_;
+    set_tickCount(duration_ms_);
+    KRKRNS_LOG("[native-emote] skip to sync motion=%s from=%.0f ms=%.0f finite=%d allplaying=%d",
+               motion_.c_str(), previous, tick_ms_, finite_graph_ ? 1 : 0, allplaying_ ? 1 : 0);
 }
 
 void TjsPlayer::progress(tjs_real milliseconds) {
@@ -532,7 +567,7 @@ void TjsPlayer::progress(tjs_real milliseconds) {
     if (milliseconds > 1000.0) milliseconds = 1000.0;
     tick_ms_ += milliseconds;
     runtime_->Tick(static_cast<float>(milliseconds / 1000.0));
-    if (playing_ && !loop_ && duration_ms_ > 0.0 && tick_ms_ >= duration_ms_) {
+    if (playing_ && loop_time_ < 0.0f && duration_ms_ > 0.0 && tick_ms_ >= duration_ms_) {
         playing_ = false;
         if (finite_graph_) {
             allplaying_ = false;
@@ -555,7 +590,7 @@ void TjsPlayer::set_tickCount(tjs_real ms) {
     if (runtime_) {
         runtime_->Seek(static_cast<float>(tick_ms_ / 1000.0));
     }
-    if (!loop_ && duration_ms_ > 0.0 && tick_ms_ >= duration_ms_) {
+    if (loop_time_ < 0.0f && duration_ms_ > 0.0 && tick_ms_ >= duration_ms_) {
         playing_ = false;
         if (finite_graph_) {
             allplaying_ = false;
@@ -590,10 +625,11 @@ void TjsPlayer::assign(iTJSDispatch2* other_dispatch) {
             RestoreVariables();
             object_ = other->object_;
             motion_ = other->motion_;
-            loop_ = other->loop_;
+            loop_time_ = other->loop_time_;
+            loop_time_reported_ = false;
             finite_graph_ = other->finite_graph_;
             duration_ms_ = other->duration_ms_;
-            runtime_->PlayMotion(object_, motion_, loop_, speed_);
+            runtime_->PlayMotion(object_, motion_, loop_time_ >= 0.0f, speed_);
             tick_ms_ = other->tick_ms_;
             runtime_->Seek(static_cast<float>(tick_ms_ / 1000.0));
             playing_ = other->playing_;
@@ -603,7 +639,8 @@ void TjsPlayer::assign(iTJSDispatch2* other_dispatch) {
     } else {
         object_ = other->object_;
         motion_ = other->motion_;
-        loop_ = other->loop_;
+        loop_time_ = other->loop_time_;
+        loop_time_reported_ = false;
         finite_graph_ = other->finite_graph_;
         duration_ms_ = other->duration_ms_;
         tick_ms_ = other->tick_ms_;

@@ -5,6 +5,7 @@
 #ifdef __SWITCH__
 #include "LayerBitmapIntf.h"
 #include "GraphicsLoadThread.h"
+#include "KrkrNSPerf.h"
 #endif
 
 #include <algorithm>
@@ -57,6 +58,9 @@ void TVPLoadWEBP(void *, void *callbackdata,
 		config.output.u.RGBA.stride = pitch;
 		config.output.u.RGBA.size = static_cast<size_t>(pitch) * height;
 		config.options.flip = bottomUp;
+#ifdef __SWITCH__
+		KrkrNSPerfScope perf(KrkrNSPerfOp::WebPDecode, data.size());
+#endif
 		// Use libwebp's single-threaded path. Its worker has crashed on Switch.
 		if (WebPDecode(data.data(), data.size(), &config) != VP8_STATUS_OK)
 			TVPThrowExceptionMessage(TVPImageLoadError, TJS_W("WebP decode failed"));

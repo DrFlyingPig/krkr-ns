@@ -26,6 +26,7 @@
 #include <typeinfo>
 #endif
 #ifdef __SWITCH__
+#include "DataPack.h"
 #include "KrkrNSPerf.h"
 #include "KrkrNSLog.h"
 #endif
@@ -433,6 +434,9 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/loadStruct)
 	ttstr mode;
 	if(numparams >= 2 && param[1]->Type() != tvtVoid) mode =*param[1];
 
+#ifdef __SWITCH__
+	const bool emptyReceiver = ni->Items.empty();
+#endif
 	ni->Items.clear();
 
 	iTJSBinaryStream* stream = TJSCreateBinaryStreamForRead(name, mode);
@@ -443,8 +447,8 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/loadStruct)
 		tjs_uint64 streamlen = stream->GetSize();
 		if( streamlen >= tTJSBinarySerializer::HEADER_LENGTH ) {
 			tjs_uint8 header[tTJSBinarySerializer::HEADER_LENGTH];
-			stream->Read( header, tTJSBinarySerializer::HEADER_LENGTH );
-			if( tTJSBinarySerializer::IsBinary( header ) ) {
+			const auto read = stream->Read( header, tTJSBinarySerializer::HEADER_LENGTH );
+			if( read == sizeof(header) && tTJSBinarySerializer::IsBinary( header ) ) {
 				tTJSBinarySerializer binload((tTJSArrayObject*)objthis);
 				tTJSVariant* var = binload.Read( stream );
 				if( var ) {
@@ -453,6 +457,30 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/loadStruct)
 					isbin = true;
 				}
 			}
+#ifdef __SWITCH__
+			else if (read == sizeof(header) && numparams == 1 && param[0]->Type() == tvtString) {
+				// Some scripts redirect Scripts.loadDataPack to [].loadStruct(path)
+				// but keep the native writer. Validate the pack before adopting it.
+				tTJSVariant value;
+				if (TVPTryLoadDataPackStruct(*stream, streamlen, header, &value) &&
+					value.Type() == tvtObject && value.AsObjectNoAddRef()) {
+					auto *root = value.AsObjectNoAddRef();
+					iTJSNativeInstance *native = nullptr;
+					if (TJS_SUCCEEDED(root->NativeInstanceSupport(TJS_NIS_GETINSTANCE,
+						ClassID_Array, &native)) && native) {
+						// Array.loadStruct must populate and return its receiver.
+						ni->Items.swap(static_cast<tTJSArrayNI *>(native)->Items);
+						if (result) *result = tTJSVariant(objthis, objthis);
+						isbin = true;
+					} else if (emptyReceiver && TJS_SUCCEEDED(root->NativeInstanceSupport(
+						TJS_NIS_GETINSTANCE, TJSGetDictionaryClassID(), &native)) && native) {
+						// The empty array is a loader. Preserve dictionary keys and values.
+						if (result) *result = value;
+						isbin = true;
+					}
+				}
+			}
+#endif
 		}
 	} catch(...) {
 		stream->Destruct();
@@ -557,6 +585,9 @@ TJS_END_NATIVE_METHOD_DECL(/* func.name */save2)
 //----------------------------------------------------------------------
 TJS_BEGIN_NATIVE_METHOD_DECL(/* func. name */saveStruct)
 {
+#ifdef __SWITCH__
+	KrkrNSPerfScope perfSave(KrkrNSPerfOp::StructSave);
+#endif
 	// saves the array into a file, that can be interpret as an expression.
 
 	TJS_GET_NATIVE_INSTANCE(/* var. name */ni, /* var. type */tTJSArrayNI);

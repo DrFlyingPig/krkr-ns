@@ -41,6 +41,8 @@
 #include "FilePathUtil.h"
 #include "tjsDictionary.h"
 #ifdef __SWITCH__
+#include "DataPack.h"
+#include "GraphicsLoaderIntf.h"
 #include "ScriptMgnIntf.h"
 #include "SystemImpl.h"
 #include "LauncherArtworkStorage.h"
@@ -78,6 +80,7 @@ extern ttstr krkrsdl2_prepare_xp3_game(const ttstr &game_directory, const ttstr 
 extern void krkrsdl2_mount_xp3_resources();
 extern bool krkrsdl2_can_launch_game();
 extern bool krkrsdl2_game_mode;
+extern void krkrsdl2_request_return_to_launcher();
 extern bool TVPTerminateOnWindowClose;
 
 // Match Kirikiroid2's TVPExecuteStartupScript: a failed patch stops that
@@ -2528,6 +2531,9 @@ static bool TVPStoragesDeleteFile(const ttstr & file)
 		return false;
 	}
 	KRKRNS_LOG("[fstat] deleteFile: removed %s", path8.c_str());
+#ifdef __SWITCH__
+	TVPInvalidateWrittenGraphic(placed);
+#endif
 #ifdef KRKRNS_RETAIN_AUTOPATH_INDEX
 	TVPClearStorageCachesForWrite(placed);
 #else
@@ -2572,6 +2578,10 @@ static bool TVPStoragesMoveFile(const ttstr & from, const ttstr & to)
 				src8.c_str(), dst8.c_str(), err);
 			return false;
 		}
+#ifdef __SWITCH__
+		TVPInvalidateWrittenGraphic(src);
+		TVPInvalidateWrittenGraphic(dst);
+#endif
 #ifdef KRKRNS_RETAIN_AUTOPATH_INDEX
 		TVPClearStorageCachesForWrite(dst);
 #else
@@ -3219,6 +3229,17 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/clearArchiveCache)
 TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/clearArchiveCache)
 //----------------------------------------------------------------------
 #ifdef __SWITCH__
+TJS_BEGIN_NATIVE_METHOD_DECL(saveOctet)
+{
+	if (numparams < 2) return TJS_E_BADPARAMCOUNT;
+	if (param[0]->Type() != tvtString || param[1]->Type() != tvtOctet)
+		return TJS_E_INVALIDPARAM;
+	TVPSaveOctet(*param[0], *param[1]);
+	if (result) result->Clear();
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(saveOctet)
+
 TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/getGameDirectoryList)
 {
 	if(result)
@@ -3350,6 +3371,16 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/launchXP3)
 		if(result) *result = false;
 		return TJS_S_OK;
 	}
+	// prepare_xp3_game releases the launcher's SDL resources before the
+	// script Window is invalidated. After that point only a new session
+	// can restore the launcher. Let the main loop do it after VM unwind.
+	struct LaunchRecovery {
+		bool armed;
+		~LaunchRecovery() {
+			if (armed) krkrsdl2_request_return_to_launcher();
+		}
+	} recovery{!krkrsdl2_game_mode && numparams >= 3 && param[2]->Type() == tvtObject &&
+		param[2]->AsObjectNoAddRef() != nullptr};
 	const ttstr entry = krkrsdl2_prepare_xp3_game(*param[0], *param[1]);
 
 	// KRKR-ns: Kirikiroid2-compatible per-game XP3 extraction filter.  Titles
@@ -3540,6 +3571,7 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/launchXP3)
 	}
 	TVPTerminateOnWindowClose = previous_terminate_on_close;
 	if(result) *result = true;
+	recovery.armed = false;
 	return TJS_S_OK;
 }
 TJS_END_NATIVE_STATIC_METHOD_DECL(/*func. name*/launchXP3)

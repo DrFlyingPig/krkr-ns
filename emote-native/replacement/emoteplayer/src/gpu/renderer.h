@@ -165,7 +165,10 @@ public:
     Status ReadTarget(std::vector<std::uint8_t>& rgba, int* width, int* height);
     // Copies only the top-down sub-rectangle `region` (clamped to target
     // bounds) into tightly packed RGBA8 bytes (GL bottom-up row order).
-    Status ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>& rgba, Rect* out_region);
+    // Pass out_tile_width to accept consecutive vertical strips instead of
+    // requiring the renderer to reassemble wide rows. Zero means linear rows.
+    Status ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>& rgba, Rect* out_region,
+                            int* out_tile_width = nullptr);
 
     // Top-down pixel bounding box of geometry submitted by the most recent Render().
     Rect LastDrawnBounds() const noexcept { return last_drawn_bounds_; }

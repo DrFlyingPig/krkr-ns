@@ -190,6 +190,7 @@ Status LayerSurfaceSink::Present(const Surface& surface, const Rect& dst,
         capture_->surface = surface;
         capture_->width = surface.width;
         capture_->height = surface.height;
+        capture_->tile_width = 0;
         capture_->bottom_up = surface.flipped;
         capture_->has_surface = true;
         capture_->has_pixels = false;
@@ -221,7 +222,8 @@ Status LayerSurfaceSink::BlitRgbaToLayer(void* layer_ptr, const std::uint8_t* rg
 Status LayerSurfaceSink::BlitRgbaRegionToLayer(void* layer_ptr, const std::uint8_t* rgba,
                                                int buf_width, int buf_height, const Rect& dst_rect,
                                                bool bottom_up, Rect* prev_dirty,
-                                               bool prev_dirty_valid, bool is_delta, bool is_bgra) {
+                                               bool prev_dirty_valid, bool is_delta, bool is_bgra,
+                                               int tile_width) {
 #if defined(KRKRNS_EMOTE_ENGINE_HOST)
     if (layer_ptr == nullptr) {
         return Status::Error(Code::InvalidArgument, "layer sink: no layer");
@@ -232,10 +234,18 @@ Status LayerSurfaceSink::BlitRgbaRegionToLayer(void* layer_ptr, const std::uint8
     }
     const Uint64 t0 = SDL_GetPerformanceCounter();
     auto* layer = static_cast<tTJSNI_BaseLayer*>(layer_ptr);
-    if (auto* image = layer->GetMainImage();
-        image != nullptr && image->GetBitmap() != nullptr &&
-        image->GetBitmap()->GetGPUDirectTexture() != 0) {
-        image->GetBitmap()->SetGPUDirectTexture(0);
+    if (auto* image = layer->GetMainImage(); image != nullptr && image->GetBitmap() != nullptr) {
+        // A full copyRect can share the previous capture with a visible layer.
+        // Detach without copying only when every pixel will be overwritten.
+        if (rgba != nullptr && !dst_rect.empty() && dst_rect.x == 0 && dst_rect.y == 0 &&
+            dst_rect.w == buf_width && dst_rect.h == buf_height &&
+            image->Is32BPP() && static_cast<int>(image->GetWidth()) == buf_width &&
+            static_cast<int>(image->GetHeight()) == buf_height && !image->IsIndependent()) {
+            image->IndependNoCopy();
+        }
+        if (image->GetBitmap()->GetGPUDirectTexture() != 0) {
+            image->GetBitmap()->SetGPUDirectTexture(0);
+        }
     }
     g_emote_sink_stage = 1;
     auto* destination =
@@ -293,23 +303,26 @@ Status LayerSurfaceSink::BlitRgbaRegionToLayer(void* layer_ptr, const std::uint8
     }
 
     if (!curr.empty()) {
-        const int src_x_offset = curr.x - dst_rect.x;
-        const int src_y_offset = curr.y - dst_rect.y;
-        const std::size_t copy_bytes = static_cast<std::size_t>(curr.w) * 4u;
-        for (int y = 0; y < curr.h; ++y) {
-            const int src_top_y = src_y_offset + y;
-            const int src_row_index = bottom_up ? (buf_height - 1 - src_top_y) : src_top_y;
-            if (src_row_index < 0 || src_row_index >= buf_height) continue;
-            const std::uint8_t* source =
-                rgba +
-                (static_cast<std::ptrdiff_t>(src_row_index) * buf_width + src_x_offset) * 4;
-            std::uint8_t* row = destination +
-                                static_cast<std::ptrdiff_t>(curr.y + y) * destination_pitch +
-                                static_cast<std::ptrdiff_t>(curr.x) * 4;
-            if (is_bgra) {
-                std::memcpy(row, source, copy_bytes);
-            } else {
-                ConvertRgbaRowToBgra(source, row, curr.w);
+        const int strip_width = tile_width > 0 ? tile_width : buf_width;
+        for (int sx = 0; sx < buf_width; sx += strip_width) {
+            const int stride = std::min(strip_width, buf_width - sx);
+            const Rect strip{dst_rect.x + sx, dst_rect.y, stride, buf_height};
+            const Rect copy = Rect::Intersect(curr, strip);
+            if (copy.empty()) continue;
+            const std::uint8_t* base = rgba +
+                (static_cast<std::ptrdiff_t>(sx) * buf_height + copy.x - strip.x) * 4;
+            const std::size_t copy_bytes = static_cast<std::size_t>(copy.w) * 4u;
+            for (int y = copy.y; y < copy.bottom(); ++y) {
+                const int src_y = y - strip.y;
+                const int row_index = bottom_up ? buf_height - 1 - src_y : src_y;
+                const auto* source = base + static_cast<std::ptrdiff_t>(row_index) * stride * 4;
+                auto* row = destination + static_cast<std::ptrdiff_t>(y) * destination_pitch +
+                            static_cast<std::ptrdiff_t>(copy.x) * 4;
+                if (is_bgra) {
+                    std::memcpy(row, source, copy_bytes);
+                } else {
+                    ConvertRgbaRowToBgra(source, row, copy.w);
+                }
             }
         }
     }
@@ -338,9 +351,9 @@ Status LayerSurfaceSink::BlitRgbaRegionToLayer(void* layer_ptr, const std::uint8
     static unsigned pixel_calls = 0;
     ++pixel_calls;
     if (pixel_calls <= 8 || (pixel_calls % 240) == 0) {
-        KRKRNS_LOG("[native-emote] blit call=%u delta=%d bgra=%d curr=%d,%d+%dx%d upd=%d,%d+%dx%d",
+        KRKRNS_LOG("[native-emote] blit call=%u delta=%d bgra=%d curr=%d,%d+%dx%d upd=%d,%d+%dx%d tile=%d",
                    pixel_calls, is_delta ? 1 : 0, is_bgra ? 1 : 0, curr.x, curr.y, curr.w, curr.h,
-                   updated.x, updated.y, updated.w, updated.h);
+                   updated.x, updated.y, updated.w, updated.h, tile_width);
     }
     return Status::Success();
 #else
@@ -354,6 +367,7 @@ Status LayerSurfaceSink::BlitRgbaRegionToLayer(void* layer_ptr, const std::uint8
     (void)prev_dirty_valid;
     (void)is_delta;
     (void)is_bgra;
+    (void)tile_width;
     return Status::Error(Code::Unsupported, "layer sink: built without engine host");
 #endif
 }
@@ -371,28 +385,16 @@ Status LayerSurfaceSink::PresentPixelsDelta(const std::uint8_t* rgba, int width,
     if (capture_ != nullptr) {
         if (rgba == nullptr || width <= 0 || height <= 0 || dst.empty()) {
             capture_->rgba.clear();
-            capture_->dst_rect = Rect{};
-            capture_->width = 0;
-            capture_->height = 0;
-            capture_->bottom_up = bottom_up;
-            capture_->is_delta = is_delta;
-            capture_->is_bgra = is_bgra;
-            capture_->has_pixels = true;
-            ++capture_->generation;
+            capture_->PublishPixels(Rect{}, bottom_up, is_delta, is_bgra);
             return Status::Success();
         }
         const std::size_t bytes =
             static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
         capture_->rgba.resize(bytes);
         std::memcpy(capture_->rgba.data(), rgba, bytes);
-        capture_->dst_rect = dst;
+        capture_->PublishPixels(dst, bottom_up, is_delta, is_bgra);
         capture_->width = width;
         capture_->height = height;
-        capture_->bottom_up = bottom_up;
-        capture_->is_delta = is_delta;
-        capture_->is_bgra = is_bgra;
-        capture_->has_pixels = true;
-        ++capture_->generation;
         return Status::Success();
     }
     Status status = BlitRgbaRegionToLayer(layer_, rgba, width, height, dst, bottom_up,

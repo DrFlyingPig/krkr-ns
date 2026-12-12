@@ -153,6 +153,15 @@ class tTJSNC_Scripts : public tTJSNativeClass
 public:
 	tTJSNC_Scripts();
 	static tjs_uint32 ClassID;
+#ifdef __SWITCH__
+	tjs_error TJS_INTF_METHOD PropGet(tjs_uint32 flag, const tjs_char *membername,
+		tjs_uint32 *hint, tTJSVariant *result, iTJSDispatch2 *objthis) override;
+
+private:
+	tTJSVariant NativeSaveDataPack;
+	tjs_string BookmarkDirectory;
+	bool UseStandardBookmarks = false;
+#endif
 
 protected:
 	tTJSNativeInstance *CreateNativeInstance();

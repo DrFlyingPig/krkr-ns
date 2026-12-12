@@ -30,6 +30,8 @@
 #include "UtilStreams.h"
 #include "tjsDictionary.h"
 #include "ScriptMgnIntf.h"
+#include <algorithm>
+#include <new>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -43,6 +45,7 @@
 #ifdef __SWITCH__
 #include "KrkrNSLog.h"
 #include "KrkrNSBitmapProbe.h"
+#include "XP3Archive.h"
 #endif
 //---------------------------------------------------------------------------
 
@@ -844,28 +847,28 @@ void TVPLoadBMP(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback si
 #ifdef __SWITCH__
 // Defined with the graphic cache below; saving a bitmap must not drop every
 // decoded image (see TVPSaveAsBMP).
+static void TVPCheckGraphicCacheLimit();
 static void TVPTrimGraphicCache(bool scriptCompact = false);
 #endif
-static void TVPWriteLE16(tTJSBinaryStream * stream, tjs_uint16 number)
+static void TVPWriteLE16(tjs_uint8 *&data, tjs_uint16 number)
 {
-	tjs_uint8 data[2];
 	data[0] = number & 0xff;
 	data[1] = (number >> 8) & 0xff;
-	stream->WriteBuffer(data, 2);
+	data += 2;
 }
 //---------------------------------------------------------------------------
-static void TVPWriteLE32(tTJSBinaryStream * stream, tjs_uint32 number)
+static void TVPWriteLE32(tjs_uint8 *&data, tjs_uint32 number)
 {
-	tjs_uint8 data[4];
 	data[0] = number & 0xff;
 	data[1] = (number >> 8) & 0xff;
 	data[2] = (number >> 16) & 0xff;
 	data[3] = (number >> 24) & 0xff;
-	stream->WriteBuffer(data, 4);
+	data += 4;
 }
 //---------------------------------------------------------------------------
 void TVPSaveAsBMP( void* formatdata, tTJSBinaryStream* dst, const tTVPBaseBitmap* bmp, const ttstr & mode, iTJSDispatch2* meta )
 {
+	KrkrNSPerfScope perfSave(KrkrNSPerfOp::BmpSave);
 	tjs_int pixelbytes;
 
 	if(mode == TJS_W("bmp32") || mode == TJS_W("bmp"))
@@ -892,83 +895,79 @@ void TVPSaveAsBMP( void* formatdata, tTJSBinaryStream* dst, const tTVPBaseBitmap
 		}
 	}
 
-	// open stream
-	tTJSBinaryStream *stream = dst;
-	tjs_uint8 * buf = NULL;
-
-	try
-	{
 #ifdef __SWITCH__
-		// A save writes a couple of megabytes, while the graphic cache holds
-		// every decoded image of the current scene: q quick save used to wipe
-		// it (66 MB measured), which made the following load re-decode the
-		// same art. Keep the cached images and only enforce the memory bound.
+	// Ordinary saves can keep scene art up to the configured limit. Preserve
+	// the existing trim for small caches. Closing the output stream still
+	// invalidates the rewritten thumbnail.
+	if(TVPGetGraphicCacheLimit() > 64ull * 1024 * 1024)
+		TVPCheckGraphicCacheLimit();
+	else
 		TVPTrimGraphicCache();
 #else
-		TVPClearGraphicCache();
+	TVPClearGraphicCache();
 #endif
 
-		// prepare header
-		tjs_uint bmppitch = bmp->GetWidth() * pixelbytes;
-		bmppitch = (((bmppitch - 1) >> 2) + 1) << 2;
+	const tjs_uint width = bmp->GetWidth(), height = bmp->GetHeight();
+	const tjs_uint bmppitch = (width * pixelbytes + 3u) & ~3u;
+	tjs_uint8 header[sizeof(TVP_WIN_BITMAPFILEHEADER) + sizeof(TVP_WIN_BITMAPINFOHEADER)] = {};
+	static_assert(sizeof(header) == 54, "BMP requires packed file and info headers");
+	const tjs_uint offset = sizeof(header) + (pixelbytes == 1 ? 1024 : 0);
+	const tjs_uint64 bytes = offset + tjs_uint64(bmppitch) * height;
+	tjs_uint8 *field = header;
+	TVPWriteLE16(field, 0x4d42);
+	TVPWriteLE32(field, static_cast<tjs_uint32>(bytes));
+	TVPWriteLE32(field, 0); // bfReserved1 and bfReserved2
+	TVPWriteLE32(field, offset);
+	TVPWriteLE32(field, sizeof(TVP_WIN_BITMAPINFOHEADER));
+	TVPWriteLE32(field, width);
+	TVPWriteLE32(field, height);
+	TVPWriteLE16(field, 1);
+	TVPWriteLE16(field, pixelbytes * 8);
+	TVPWriteLE32(field, BI_RGB); // remaining info fields are zero
+	dst->WriteBuffer(header, sizeof(header));
 
-		TVPWriteLE16(stream, 0x4d42);  /* bfType */
-		TVPWriteLE32(stream, sizeof(TVP_WIN_BITMAPFILEHEADER) +
-				sizeof(TVP_WIN_BITMAPINFOHEADER) + bmppitch * bmp->GetHeight() +
-				(pixelbytes == 1 ? 1024 : 0)); /* bfSize */
-		TVPWriteLE16(stream, 0); /* bfReserved1 */
-		TVPWriteLE16(stream, 0); /* bfReserved2 */
-		TVPWriteLE32(stream, sizeof(TVP_WIN_BITMAPFILEHEADER) +
-				sizeof(TVP_WIN_BITMAPINFOHEADER)+
-				(pixelbytes == 1 ? 1024 : 0)); /* bfOffBits */
-
-		TVPWriteLE32(stream, sizeof(TVP_WIN_BITMAPINFOHEADER)); /* biSize */
-		TVPWriteLE32(stream, bmp->GetWidth()); /* biWidth */
-		TVPWriteLE32(stream, bmp->GetHeight()); /* biHeight */
-		TVPWriteLE16(stream, 1); /* biPlanes */
-		TVPWriteLE16(stream, pixelbytes * 8); /* biBitCount */
-		TVPWriteLE32(stream, BI_RGB); /* biCompression */
-		TVPWriteLE32(stream, 0); /* biSizeImage */
-		TVPWriteLE32(stream, 0); /* biXPelsPerMeter */
-		TVPWriteLE32(stream, 0); /* biYPelsPerMeter */
-		TVPWriteLE32(stream, 0); /* biClrUsed */
-		TVPWriteLE32(stream, 0); /* biClrImportant */
-
-		// write palette
-		if(pixelbytes == 1)
+	if(pixelbytes == 1)
+	{
+		tjs_uint8 palette[1024];
+		tjs_uint8 *p = palette;
+		for(tjs_int i = 0; i < 256; i++)
 		{
-			tjs_uint8 palette[1024];
-			tjs_uint8 * p = palette;
-			for(tjs_int i = 0; i < 256; i++)
-			{
-				p[0] = TVP252DitherPalette[0][i];
-				p[1] = TVP252DitherPalette[1][i];
-				p[2] = TVP252DitherPalette[2][i];
-				p[3] = 0;
-				p += 4;
-			}
-			stream->WriteBuffer(palette, 1024);
+			p[0] = TVP252DitherPalette[0][i];
+			p[1] = TVP252DitherPalette[1][i];
+			p[2] = TVP252DitherPalette[2][i];
+			p[3] = 0;
+			p += 4;
 		}
+		dst->WriteBuffer(palette, sizeof(palette));
+	}
 
-		// write bitmap body
-		for(tjs_int y = bmp->GetHeight() - 1; y >= 0; y --)
+	// Group complete bottom-up rows into synchronous writes. Fall back to
+	// the original one-row footprint if the optional buffer cannot fit.
+	constexpr tjs_uint chunkBytes = 64 * 1024;
+	tjs_uint rows = bmppitch ? (std::min)(height, chunkBytes / bmppitch) : 0;
+	std::unique_ptr<tjs_uint8[]> buffer;
+	if(rows > 1) buffer.reset(new(std::nothrow) tjs_uint8[rows * bmppitch]);
+	if(height && !buffer)
+	{
+		rows = 1;
+		buffer.reset(new tjs_uint8[bmppitch]);
+	}
+	// Deterministic zero padding for non-aligned 8/24-bit scanlines.
+	if(buffer && bmppitch != width * pixelbytes) memset(buffer.get(), 0, rows * bmppitch);
+	tjs_uint pending = 0;
+	for(tjs_uint y = height; y-- > 0;)
+	{
+		auto *dest = buffer.get() + pending * bmppitch;
+		try
 		{
-			if(!buf) buf = new tjs_uint8[bmppitch];
+			const auto *src = static_cast<const tjs_uint8 *>(bmp->GetScanLine(y));
 			if(pixelbytes == 4)
-			{
-				memcpy(buf, bmp->GetScanLine(y), bmppitch);
-			}
+				memcpy(dest, src, bmppitch);
 			else if(pixelbytes == 1)
-			{
-				TVPDither32BitTo8Bit(buf, (const tjs_uint32*)bmp->GetScanLine(y),
-					bmp->GetWidth(), 0, y);  
-			}
+				TVPDither32BitTo8Bit(dest, reinterpret_cast<const tjs_uint32 *>(src), width, 0, y);
 			else
 			{
-				const tjs_uint8 *src = (const tjs_uint8 *)bmp->GetScanLine(y);
-				tjs_uint8 *dest = buf;
-				tjs_int w = bmp->GetWidth();
-				for(tjs_int x = 0; x < w; x++)
+				for(tjs_uint x = 0; x < width; x++)
 				{
 					dest[0] = src[0];
 					dest[1] = src[1];
@@ -977,15 +976,20 @@ void TVPSaveAsBMP( void* formatdata, tTJSBinaryStream* dst, const tTVPBaseBitmap
 					src += 4;
 				}
 			}
-			stream->WriteBuffer(buf, bmppitch);
+		}
+		catch(...)
+		{
+			// Preserve the prefix of completed rows on a source failure.
+			if(pending) dst->WriteBuffer(buffer.get(), pending * bmppitch);
+			throw;
+		}
+		if(++pending == rows || y == 0)
+		{
+			dst->WriteBuffer(buffer.get(), pending * bmppitch);
+			pending = 0;
 		}
 	}
-	catch(...)
-	{
-		if(buf) delete [] buf;
-		throw;
-	}
-	if(buf) delete [] buf;
+	perfSave.Bytes(bytes);
 }
 //---------------------------------------------------------------------------
 
@@ -1410,10 +1414,18 @@ struct tTVPGraphicsSearchData
 	tjs_uint DesW; // desired width ( 0 for original size )
 	tjs_uint DesH; // desired height ( 0 for original size )
 	bool Unpadding = false; // requested CPU layout is part of the load contract
+#ifdef __SWITCH__
+	tjs_uint64 ArchiveGeneration = 0;
+	tjs_int ArchiveIndex = -1;
+#endif
 
 	bool operator == (const tTVPGraphicsSearchData &rhs) const
 	{
-		return KeyIdx == rhs.KeyIdx && Mode == rhs.Mode &&
+		return
+#ifdef __SWITCH__
+			ArchiveGeneration == rhs.ArchiveGeneration && ArchiveIndex == rhs.ArchiveIndex &&
+#endif
+			KeyIdx == rhs.KeyIdx && Mode == rhs.Mode &&
 			Name == rhs.Name && DesW == rhs.DesW && DesH == rhs.DesH && Unpadding == rhs.Unpadding;
 	}
 };
@@ -1430,6 +1442,10 @@ public:
 		v ^= val.DesW + (val.DesW >> 8);
 		v ^= val.DesH + (val.DesH >> 8);
 		if (val.Unpadding) v ^= 0x9e3779b9u;
+#ifdef __SWITCH__
+		if (val.ArchiveGeneration)
+			v ^= tjs_uint32(val.ArchiveGeneration) ^ (tjs_uint32(val.ArchiveIndex) * 0x9e3779b9u);
+#endif
 		return v;
 	}
 };
@@ -1535,6 +1551,44 @@ tjs_uint64 TVPGraphicCacheSystemLimit = 0; // maximum possible value of  TVPGrap
 // Recursive so nested helpers (CheckLimit inside Push/SetLimit) do not deadlock.
 static std::recursive_mutex gGraphicCacheLock;
 static tjs_uint64 TVPGraphicCacheEpoch = 0;
+#ifdef __SWITCH__
+// Mutually exclusive with the normal cache. Share the LRU, pins, memory
+// pressure callbacks and clear/epoch boundaries, but never expose raw
+// (pre-mask) images to a normal cache lookup or asynchronous preload.
+static tjs_uint64 TVPArchiveImageLimit = 0;
+void TVPInvalidateWrittenGraphic(const ttstr &name)
+{
+	// A bookmark image is rewritten under the same path. Trimming by size
+	// keeps recently viewed slots alive and is not a coherency mechanism.
+	// The lookup key is the requested name, possibly without its extension.
+	const auto *path = name.c_str();
+	const auto *dot = path + name.GetLen();
+	while (dot != path && dot[-1] != TJS_W('.') && dot[-1] != TJS_W('/')) --dot;
+	if (dot == path || dot[-1] != TJS_W('.')) return;
+	--dot;
+	if (TJS_strcmp(dot, TJS_W(".bmp")) && TJS_strcmp(dot, TJS_W(".jpg")) &&
+		TJS_strcmp(dot, TJS_W(".jpeg")) && TJS_strcmp(dot, TJS_W(".png"))) return;
+	const auto stemLength = static_cast<tjs_int>(dot - path);
+	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+	// Synchronous loads that read the old bytes must not republish them.
+	++TVPGraphicCacheEpoch;
+	unsigned removed = 0;
+	for (auto it = TVPGraphicCache.GetFirst(); !it.IsNull();)
+	{
+		auto current = it++;
+		const auto &key = current.GetKey();
+		if (key.Name != name && (key.Name.GetLen() != stemLength ||
+			TJS_strncmp(key.Name.c_str(), path, stemLength) != 0)) continue;
+		const auto size = current.GetValue().GetObjectNoAddRef()->GetSize();
+		if (TVPGraphicCache.Delete(key)) {
+			TVPGraphicCacheTotalBytes -= size;
+			++removed;
+		}
+	}
+	if (removed && krkrsdl2_perf_enabled())
+		KRKRNS_LOG_DEFERRED("[image-cache] write invalidated=%u", removed);
+}
+#endif
 static void TVPReleaseGraphicImageData(tTVPGraphicImageData *data)
 {
 	if (data) {
@@ -1592,7 +1646,11 @@ void GraphicsLoaderResetSessionProbe()
 static void TVPCheckGraphicCacheLimit()
 {
 	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
-	while(TVPGraphicCacheTotalBytes > TVPGraphicCacheLimit)
+	tjs_uint64 limit = TVPGraphicCacheLimit;
+#ifdef __SWITCH__
+	if (TVPArchiveImageLimit) limit = TVPArchiveImageLimit;
+#endif
+	while(TVPGraphicCacheTotalBytes > limit)
 	{
 		// chop last graphics
 		tTVPGraphicCache::tIterator i;
@@ -1643,6 +1701,17 @@ void TVPClearGraphicCache()
 // retention bound, without bumping the cache epoch: entries below the bound
 // stay valid, so an in-flight async decode for one of them can still attach.
 static const tjs_uint64 TVPGraphicCacheCompactRetention = 64ull * 1024 * 1024;
+#ifdef __SWITCH__
+void TVPBeginArchiveImageCache()
+{
+	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+	if (TVPGraphicCacheEnabled || !TVPGraphicCacheSystemLimit) return;
+	TVPArchiveImageLimit = std::min(TVPGraphicCacheSystemLimit, TVPGraphicCacheCompactRetention);
+	if (krkrsdl2_perf_enabled())
+		KRKRNS_LOG_DEFERRED("[image-cache] archive-only limit=%llu",
+			static_cast<unsigned long long>(TVPArchiveImageLimit));
+}
+#endif
 static void TVPTrimGraphicCache(bool scriptCompact)
 {
 	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
@@ -1826,9 +1895,72 @@ bool TVPHasImageCache( const ttstr& nname, tTVPGraphicLoadMode mode, tjs_uint dw
 	return false;
 }
 //---------------------------------------------------------------------------
+#ifdef __SWITCH__
+// The caller has already opened the actual winning stream. Only reuse native
+// decoder output; mask and province selection still run on every request.
+template<class Decode>
+static bool TVPDecodeArchiveGraphic(tTVPGraphicHandlerType *handler, tTVPLoadGraphicData &data,
+	tTJSBinaryStream *stream, tTVPGraphicLoadMode mode, const Decode &decode)
+{
+	auto *entry = dynamic_cast<tTVPXP3ArchiveStream *>(stream);
+	if (!entry || TVPHasXP3ArchiveFilters() || handler->IsPlugin ||
+		handler->LoadHandler != TVPLoadGraphicBySignature || mode != glmNormal) return false;
+
+	tTVPGraphicsSearchData key;
+	key.Name = data.Name;
+	key.KeyIdx = data.ColorKey;
+	key.Mode = mode;
+	key.DesW = data.DesW;
+	key.DesH = data.DesH;
+	key.Unpadding = data.Unpadding;
+	key.ArchiveGeneration = entry->GetContentGeneration();
+	key.ArchiveIndex = entry->GetStorageIndex();
+	const auto hash = tTVPGraphicCache::MakeHash(key);
+	tTVPGraphicCachePin pin;
+	tjs_uint64 epoch, limit;
+	{
+		std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+		if (!TVPArchiveImageLimit) return false;
+		epoch = TVPGraphicCacheEpoch;
+		limit = TVPArchiveImageLimit;
+		if (auto *hit = TVPGraphicCache.FindAndTouchWithHash(key, hash))
+			pin.Capture(hit->GetObjectNoAddRef());
+	}
+	if (auto *hit = pin.Get()) {
+		KrkrNSPerfScope perf(KrkrNSPerfOp::ArchiveImageHit, hit->GetSize());
+		pin.AssignToBitmap(data.Dest);
+		data.BufW = data.Dest->GetWidth();
+		data.BufH = data.Dest->GetHeight();
+		if (hit->MetaInfo) data.MetaInfo = new std::vector<tTVPGraphicMetaInfoPair>(*hit->MetaInfo);
+		krkrsdl2_perf_cache(true);
+		return true;
+	}
+
+	decode();
+	const tjs_uint64 bytes = tjs_uint64(data.Dest->GetWidth()) * data.Dest->GetHeight() * 4;
+	if (bytes > limit || TVPHasXP3ArchiveFilters()) return true;
+	try {
+		KrkrNSPerfScope perf(KrkrNSPerfOp::ArchiveImageStore, bytes);
+		std::unique_ptr<tTVPGraphicImageData, decltype(&TVPReleaseGraphicImageData)>
+			image(new tTVPGraphicImageData(), TVPReleaseGraphicImageData);
+		image->AssignBitmap(data.Dest, true); // shared, copy-on-write before applying masks
+		if (data.MetaInfo) image->MetaInfo = new std::vector<tTVPGraphicMetaInfoPair>(*data.MetaInfo);
+		std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+		if (epoch == TVPGraphicCacheEpoch && TVPArchiveImageLimit &&
+			!TVPGraphicCache.FindWithHash(key, hash)) {
+			TVPStoreGraphicCache(key, hash, image.get());
+			TVPCheckGraphicCacheLimit();
+		}
+	} catch (const std::bad_alloc &) {
+		// Caching is optional. The original decode already succeeded.
+	}
+	return true;
+}
+#endif
+
 static bool TVPInternalLoadGraphic(tTVPBaseBitmap *dest, const ttstr &_name,
 	tjs_uint32 keyidx, tjs_uint desw, tjs_int desh, std::vector<tTVPGraphicMetaInfoPair> * * MetaInfo,
-		tTVPGraphicLoadMode mode, ttstr *provincename, bool unpadding=false)
+		tTVPGraphicLoadMode mode, ttstr *provincename, bool unpadding, bool archiveCache)
 {
 	// name must be normalized.
 	// if "provincename" is non-null, this function set it to province storage
@@ -1929,10 +2061,17 @@ static bool TVPInternalLoadGraphic(tTVPBaseBitmap *dest, const ttstr &_name,
 		TVPLoadGraphic_ScanLineCallback, TVPLoadGraphic_MetaInfoPushCallback,
 		name, keyidx, mode))
 	{
-		KrkrNSPerfScope perfDecode(KrkrNSPerfOp::ImageDecode);
-		(handler->Load)(handler->FormatData, (void*)&data, TVPLoadGraphic_SizeCallback,
-			TVPLoadGraphic_ScanLineCallback, TVPLoadGraphic_MetaInfoPushCallback,
-			holder.Get(), keyidx, mode);
+		auto decode = [&]() {
+			krkrsdl2_perf_cache(false);
+			KrkrNSPerfScope perfDecode(KrkrNSPerfOp::ImageDecode);
+			(handler->Load)(handler->FormatData, (void*)&data, TVPLoadGraphic_SizeCallback,
+				TVPLoadGraphic_ScanLineCallback, TVPLoadGraphic_MetaInfoPushCallback,
+				holder.Get(), keyidx, mode);
+		};
+#ifdef __SWITCH__
+		if (!archiveCache || !TVPDecodeArchiveGraphic(handler, data, holder.Get(), mode, decode))
+#endif
+			decode();
 	}
 #endif
 
@@ -2154,11 +2293,14 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 	hash = tTVPGraphicCache::MakeHash(searchdata);
 	tTVPGraphicCachePin cached;
 	tjs_uint64 cacheEpoch = 0;
-	bool cacheInitiallyEnabled = false, cacheHeap = false;
+	bool cacheInitiallyEnabled = false, cacheHeap = false, archiveCache = false;
 	bool tileCachedRule = false;
 	{
 		std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
 		cacheInitiallyEnabled = TVPGraphicCacheEnabled;
+#ifdef __SWITCH__
+		archiveCache = TVPArchiveImageLimit != 0;
+#endif
 		cacheEpoch = TVPGraphicCacheEpoch;
 		cacheHeap = TVPAllocGraphicCacheOnHeap;
 		if (cacheInitiallyEnabled) {
@@ -2261,11 +2403,6 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 	}
 #endif
 
-	// not found
-	krkrsdl2_perf_cache(false);
-
-
-
 	// load into dest
 	KrkrNSSlowOperation slow("image-decode", &nname);
 	tTVPGraphicImageData * data = NULL;
@@ -2275,7 +2412,7 @@ void TVPLoadGraphic(tTVPBaseBitmap *dest, const ttstr &name, tjs_int32 keyidx,
 	iTJSDispatch2* metadata = nullptr;
 	try
 	{
-		TVPInternalLoadGraphic(dest, nname, keyidx, desw, desh, &mi, mode, &pn, unpadding);
+		TVPInternalLoadGraphic(dest, nname, keyidx, desw, desh, &mi, mode, &pn, unpadding, archiveCache);
 		if(provincename) *provincename = pn;
 		// Attribution: a cache miss still has bookkeeping after the codec, and
 		// the outer graphic-load figure hides where it goes.
@@ -2464,6 +2601,12 @@ void TVPSetGraphicCacheLimit(tjs_uint64 limit)
 {
 	// set limit of graphic cache by total bytes.
 	std::lock_guard<std::recursive_mutex> lock(gGraphicCacheLock);
+#ifdef __SWITCH__
+	if (TVPArchiveImageLimit) {
+		TVPArchiveImageLimit = 0;
+		TVPClearGraphicCache();
+	}
+#endif
 	++TVPGraphicCacheEpoch;
 	if(limit == 0 )
 	{

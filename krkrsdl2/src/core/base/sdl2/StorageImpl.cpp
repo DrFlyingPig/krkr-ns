@@ -16,6 +16,9 @@
 #include "MsgIntf.h"
 
 #include "StorageImpl.h"
+#ifdef __SWITCH__
+#include "GraphicsLoaderIntf.h"
+#endif
 #include "WindowImpl.h"
 #include "SysInitIntf.h"
 #include "DebugIntf.h"
@@ -1206,6 +1209,13 @@ tTVPLocalFileStream::tTVPLocalFileStream(const ttstr &origname,
 	tjs_uint32 access = flag & TJS_BS_ACCESS_MASK;
 	io_handle = NULL;
 	written = false;
+#ifdef __SWITCH__
+	// FileMedia receives the domain and path, whereas TVPOpenStream passes
+	// the complete storage name. Keep the cache key until SDL has flushed.
+	if (access != TJS_BS_READ)
+		writtenStorageName = origname.StartsWith(TJS_W("file://")) ?
+			origname : ttstr(TJS_W("file://")) + origname;
+#endif
 	const char* mode = "rb";
 	switch(access)
 	{
@@ -1268,6 +1278,9 @@ tTVPLocalFileStream::~tTVPLocalFileStream()
 	{
 		SDL_RWclose(io_handle);
 	}
+#ifdef __SWITCH__
+	if (!writtenStorageName.IsEmpty()) TVPInvalidateWrittenGraphic(writtenStorageName);
+#endif
 
 	// push current tick as an environment noise
 	// (timing information from file accesses may be good noises)

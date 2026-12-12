@@ -631,7 +631,8 @@ Status Renderer::ReadTarget(std::vector<std::uint8_t>& rgba, int* width, int* he
     return Status::Success();
 }
 
-Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>& rgba, Rect* out_region) {
+Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>& rgba, Rect* out_region,
+                                  int* out_tile_width) {
     if (!initialized_ || target_.framebuffer == 0 || target_.width <= 0 || target_.height <= 0) {
         return Status::Error(Code::State, "renderer target not allocated");
     }
@@ -642,6 +643,7 @@ Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>&
     if (clipped.empty()) {
         rgba.clear();
         if (out_region != nullptr) *out_region = Rect{};
+        if (out_tile_width != nullptr) *out_tile_width = 0;
         return Status::Success();
     }
 
@@ -671,7 +673,8 @@ Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>&
 #endif
     };
 
-    if (config_.read_tile_width <= 0 || config_.read_tile_width >= gl_w) {
+    const bool tiled = config_.read_tile_width > 0 && config_.read_tile_width < gl_w;
+    if (!tiled) {
         timed_read(gl_x, gl_y, gl_w, gl_h, readback_.data());
     } else {
         // Vertical-strip tiled readback (EmoteGLRenderBackend.cpp:608-630) without
@@ -679,10 +682,18 @@ Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>&
         // compatibility renderers (e.g. Mesa NV120 caps wide single calls at 25%).
         const int tile_width = config_.read_tile_width;
         const std::size_t row_bytes = static_cast<std::size_t>(gl_w) * 4u;
+        if (out_tile_width == nullptr) {
+            read_scratch_.resize(static_cast<std::size_t>(tile_width) * gl_h * 4u);
+        }
         for (int tx = 0; tx < gl_w; tx += tile_width) {
             const int tw = std::min(tile_width, gl_w - tx);
+            if (out_tile_width != nullptr) {
+                // The adaptor copies these rows straight into the final bitmap.
+                const std::size_t offset = static_cast<std::size_t>(tx) * gl_h * 4u;
+                timed_read(gl_x + tx, gl_y, tw, gl_h, readback_.data() + offset);
+                continue;
+            }
             const std::size_t tile_row_bytes = static_cast<std::size_t>(tw) * 4u;
-            read_scratch_.resize(tile_row_bytes * static_cast<std::size_t>(gl_h));
             timed_read(gl_x + tx, gl_y, tw, gl_h, read_scratch_.data());
             for (int row = 0; row < gl_h; ++row) {
                 std::memcpy(readback_.data() + static_cast<std::size_t>(row) * row_bytes +
@@ -697,6 +708,7 @@ Status Renderer::ReadTargetRegion(const Rect& region, std::vector<std::uint8_t>&
     if (!status.ok()) return status;
     rgba.swap(readback_);
     if (out_region != nullptr) *out_region = clipped;
+    if (out_tile_width != nullptr) *out_tile_width = tiled ? config_.read_tile_width : 0;
     return Status::Success();
 }
 Status Renderer::RenderTo(const RenderList& list, const RenderTarget& target, const Rect& clip, float opacity,

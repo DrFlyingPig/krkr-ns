@@ -215,6 +215,9 @@ class tTVPLocalFileStream : public tTJSBinaryStream
 private:
 	SDL_RWops * io_handle;
 	bool written;
+#ifdef __SWITCH__
+	ttstr writtenStorageName;
+#endif
 
 public:
 	tTVPLocalFileStream(const ttstr &origname, const ttstr & localname,

@@ -578,10 +578,11 @@ private:
 	}
 
 public:
-	bool ReadScenarioIndex()
+	bool ReadScenarioIndex(bool allowV3Backdrop = false)
 	{
 		ParseHeader();
-		if (Header.Version != 2 || Header.Encrypt) return false;
+		if (Header.Encrypt || (Header.Version != 2 && !(allowV3Backdrop && Header.Version == 3)))
+			return false;
 		const auto charset = ReadArrayView(Header.OffsetNames);
 		const auto nodes = ReadArrayView(charset.End);
 		const auto names = ReadArrayView(nodes.End);
@@ -637,12 +638,36 @@ public:
 		if (lines.Offsets.Count > 32768) return {};
 		for (size_t i = 0; i < lines.Offsets.Count; ++i)
 		{
-			const auto line = ScenarioElements(lines.At(*this, i));
-			const auto checkpoint = ScenarioUnsigned(line.At(*this, 0));
-			if (checkpoint < point || checkpoint > INT32_MAX) continue;
-			const auto state = ScenarioElements(ScenarioMember(line.At(*this, 1), TJS_W("data")));
-			// Dialogue checkpoints between replay snapshots carry no state.
-			if (state.Offsets.Count == 0) continue;
+			const auto row = lines.At(*this, i);
+			if (Header.Version == 3 && (!row || row >= Data.size() || Data[row] <= 1)) return {};
+			const auto line = ScenarioElements(row);
+			const auto slot = line.At(*this, 0);
+			auto snapshot = line.At(*this, 1);
+			if (Header.Version == 3)
+			{
+				// Only hint the exact checkpoint. A numeric SAVE_STATE indexes
+				// texts (one based), not the next embedded replay snapshot.
+				if (!slot || slot >= Data.size() || Data[slot] < 4 || Data[slot] > 0x0c) continue;
+				const auto checkpoint = ReadSignedValue(slot + 1, Data[slot] - 4);
+				if (checkpoint < point) continue;
+				if (checkpoint != point) return {};
+				if (!HasTag(snapshot, 0x21))
+				{
+					if (!snapshot || snapshot >= Data.size() || Data[snapshot] < 5 ||
+						Data[snapshot] > 0x0c) return {};
+					const auto ref = ReadSignedValue(snapshot + 1, Data[snapshot] - 4);
+					const auto texts = ScenarioElements(ScenarioMember(scene, TJS_W("texts")));
+					if (ref <= 0 || static_cast<tjs_uint64>(ref) > texts.Offsets.Count) return {};
+					snapshot = ScenarioElements(texts.At(*this, static_cast<size_t>(ref - 1))).At(*this, 4);
+				}
+			}
+			else
+			{
+				const auto checkpoint = ScenarioUnsigned(slot);
+				if (checkpoint < point || checkpoint > INT32_MAX) continue;
+			}
+			const auto state = ScenarioElements(ScenarioMember(snapshot, TJS_W("data")));
+			if (state.Offsets.Count == 0 && Header.Version == 2) continue;
 			if (state.Offsets.Count > 256) return {};
 			SavedSceneImages images;
 			for (size_t entry = 0; entry < state.Offsets.Count; ++entry)
@@ -655,7 +680,7 @@ public:
 					images.Stage = StageFile(object);
 					continue;
 				}
-				if (kind != TJS_W("character") || images.Stands.size() == 8) continue;
+				if (Header.Version != 2 || kind != TJS_W("character") || images.Stands.size() == 8) continue;
 				const auto redraw = ScenarioMember(object, TJS_W("redraw"));
 				if (ScenarioUnsigned(ScenarioMember(redraw, TJS_W("disp"))) != 2) continue;
 				const auto image = ScenarioMember(redraw, TJS_W("imageFile"));
@@ -1090,7 +1115,7 @@ public:
 
 	bool ReadScenePreparationTables()
 	{
-		if (ReadArrayView(Header.OffsetStrings).Count > 16384 ||
+		if (Header.Version != 2 || ReadArrayView(Header.OffsetStrings).Count > 16384 ||
 			ReadArrayView(Header.OffsetChunkOffsets).Count != 0 ||
 			ReadArrayView(Header.OffsetChunkLengths).Count != 0)
 			return false;
@@ -1440,13 +1465,17 @@ static bool ScenePsbPreparationEnabled()
 	return enabled;
 }
 
-static void PrepareScenePsb(const ttstr &placed, std::unique_ptr<PsbReader> reader)
+static bool IsPlacedXp3Member(const ttstr &placed)
 {
-	if (!ScenePsbPreparationEnabled() || !::krkr_exact_proof::FactoriesPristine()) return;
 	const auto qualified = placed.AsStdString();
 	const auto member = qualified.find(TVPArchiveDelimiter);
-	if (member == tjs_string::npos ||
-		TVPExtractStorageExt(ttstr(qualified.substr(0, member))) != TJS_W(".xp3"))
+	return member != tjs_string::npos &&
+		TVPExtractStorageExt(ttstr(qualified.substr(0, member))) == TJS_W(".xp3");
+}
+
+static void PrepareScenePsb(const ttstr &placed, std::unique_ptr<PsbReader> reader)
+{
+	if (!ScenePsbPreparationEnabled() || !::krkr_exact_proof::FactoriesPristine() || !IsPlacedXp3Member(placed))
 		return;
 	std::lock_guard<std::mutex> lock(ScenePsbMutex);
 	if (ScenePsb && ((ScenePsb->Placed == placed && ScenePsb->DataPath == TVPDataPath) ||
@@ -1563,7 +1592,10 @@ static std::unique_ptr<PsbReader> OpenScenarioIndex(const ttstr &storage, ttstr 
 	tTVPStreamHolder holder(placed);
 	if (holder.Get()->GetSize() > 8 * 1024 * 1024) return {};
 	auto reader = std::make_unique<PsbReader>(ReadAll(holder.Get()));
-	if (!reader->ReadScenarioIndex()) return {};
+	// Only the active save supplies a selected member. Keep successor
+	// speculation and filtered or loose sources on the previous v2 path.
+	const bool allowV3Backdrop = selected && !TVPHasXP3ArchiveFilters() && IsPlacedXp3Member(placed);
+	if (!reader->ReadScenarioIndex(allowV3Backdrop)) return {};
 	if (selected) *selected = placed;
 	return reader;
 }
@@ -1696,7 +1728,8 @@ static std::array<StandBody, 2> ResolveStandBodies(const SavedStandImage &image)
 	return {ReadStandBody(base, part), ReadStandBody(base + TJS_W("_0"), part)};
 }
 
-static bool AddWarmImage(std::vector<ttstr> &images, const ttstr &stem, const tjs_char *ext)
+static bool AddWarmImage(std::vector<ttstr> &images, const ttstr &stem, const tjs_char *ext,
+	bool requireArchive = false)
 {
 	if (!IsLocalAssetName(stem) || !TVPExtractStorageExt(stem).IsEmpty()) return false;
 	const ttstr name = TVPNormalizeStorageName(stem + ext);
@@ -1704,6 +1737,7 @@ static bool AddWarmImage(std::vector<ttstr> &images, const ttstr &stem, const tj
 	ttstr placed;
 	tTVPGraphicHandlerType *handler = nullptr;
 	if (TVPResolveGraphicForAsyncTouch(name, placed, handler) &&
+		(!requireArchive || (!handler->IsPlugin && IsPlacedXp3Member(TVPGetPlacedPath(placed)))) &&
 		!TVPResolveGraphicForAsyncTouch(base + TJS_W("_m"), placed, handler) &&
 		!TVPResolveGraphicForAsyncTouch(base + TJS_W("_p"), placed, handler) &&
 		std::find(images.begin(), images.end(), name) == images.end())
@@ -1750,6 +1784,21 @@ void TVPWarmKAGContinueImages()
 		if (!current)
 		{
 			if (krkrsdl2_perf_enabled()) KRKRNS_LOG_DEFERRED("[scene-prefetch] scenario unavailable");
+			return;
+		}
+		if (current->Version() == 3)
+		{
+			// A v3 index is only used to enqueue the saved backdrop. No
+			// successor prediction, stand lookup or prepared PSB publication.
+			const auto savedImages = current->ReadSavedSceneImages(saved.Label, saved.Point);
+			const bool queued = AddWarmImage(images, savedImages.Stage, TJS_W(".png"), /*requireArchive=*/true);
+			if (krkrsdl2_perf_enabled())
+				KRKRNS_LOG_DEFERRED("[scene-prefetch] v3 point=%u backdrop=%d", saved.Point, int(queued));
+			if (queued)
+			{
+				TVPTouchImages(images, 0, 0);
+				ContinuePrefetchNames.push_back(images.front());
+			}
 			return;
 		}
 		if (saved.Point == 339 &&

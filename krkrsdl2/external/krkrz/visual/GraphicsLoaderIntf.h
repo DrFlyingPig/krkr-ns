@@ -265,6 +265,12 @@ extern tjs_uint64 TVPGraphicCacheSystemLimit;
 	// maximum possible value of Graphic Cache Limit
 
 TJS_EXP_FUNC_DEF(void, TVPClearGraphicCache, ());
+#ifdef __SWITCH__
+// Only used during game initialization, before any script cache setting.
+void TVPBeginArchiveImageCache();
+// Call after closing a modified file, using its normalized storage name.
+void TVPInvalidateWrittenGraphic(const ttstr &name);
+#endif
 	// clear graphic cache
 
 

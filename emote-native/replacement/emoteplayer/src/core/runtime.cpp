@@ -186,6 +186,15 @@ public:
             const Rect target_region = can_delta ? renderer_.LastChangedBounds()
                                                  : renderer_.LastDrawnBounds();
             Rect read_rect{};
+            if (CapturedFrame* capture = sink_.cpu_capture()) {
+                int tile_width = 0;
+                Status read = renderer_.ReadTargetRegion(target_region, capture->rgba,
+                                                         &read_rect, &tile_width);
+                if (!read.ok()) return read;
+                capture->PublishPixels(read_rect, rendered.value.flipped, can_delta,
+                                       options_.bgra_output, tile_width);
+                return Status::Success();
+            }
             Status read = renderer_.ReadTargetRegion(target_region, readback_rgba_, &read_rect);
             if (!read.ok()) return read;
             const std::uint8_t* pixels = read_rect.empty() ? nullptr : readback_rgba_.data();

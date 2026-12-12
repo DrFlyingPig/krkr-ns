@@ -10,6 +10,10 @@
 //---------------------------------------------------------------------------
 
 #include "tjsCommHead.h"
+#ifdef __SWITCH__
+#include "DataPack.h"
+#include "KrkrNSPerf.h"
+#endif
 
 #include "tjsDictionary.h"
 #include "proof_registry.h"
@@ -204,8 +208,8 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/loadStruct)
 			tjs_uint64 streamlen = stream->GetSize();
 			if( streamlen >= tTJSBinarySerializer::HEADER_LENGTH ) {
 				tjs_uint8 header[tTJSBinarySerializer::HEADER_LENGTH];
-				stream->Read( header, tTJSBinarySerializer::HEADER_LENGTH );
-				if( tTJSBinarySerializer::IsBinary( header ) ) {
+				const auto read = stream->Read( header, tTJSBinarySerializer::HEADER_LENGTH );
+				if( read == sizeof(header) && tTJSBinarySerializer::IsBinary( header ) ) {
 					if( !dic ) dic = (tTJSDictionaryObject*)TJSCreateDictionaryObject();
 					tTJSBinarySerializer binload(dic);
 					tTJSVariant* var = binload.Read( stream );
@@ -219,6 +223,15 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/loadStruct)
 						dic = NULL;
 					}
 				}
+#ifdef __SWITCH__
+				// Some compatibility scripts bind Scripts.loadDataPack to
+				// Dictionary.loadStruct while keeping the native DataPack writer.
+				// Only extend the static, single-filename form. Instance loads
+				// must retain the existing dictionary identity and mode rules.
+				else if (read == sizeof(header) && dicfree && numparams == 1 &&
+					param[0]->Type() == tvtString)
+					isbin = TVPTryLoadDataPackStruct(*stream, streamlen, header, result);
+#endif
 			}
 		} catch(...) {
 			stream->Destruct();
@@ -259,6 +272,9 @@ TJS_END_NATIVE_STATIC_METHOD_DECL(/*func.name*/save)
 //----------------------------------------------------------------------
 TJS_BEGIN_NATIVE_METHOD_DECL(/*func.name*/saveStruct)
 {
+#ifdef __SWITCH__
+	KrkrNSPerfScope perfSave(KrkrNSPerfOp::StructSave);
+#endif
 	// Structured output for flie;
 	// the content can be interpret as an expression to re-construct the object.
 

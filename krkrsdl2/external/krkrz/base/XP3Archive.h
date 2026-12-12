@@ -216,6 +216,8 @@ public:
 #ifdef __SWITCH__
 	KrkrSharedBytes ShareUnfilteredCompressedEntry();
 	tjs_uint32 GetFileHash() const { return Owner->GetFileHash(StorageIndex); }
+	std::uint64_t GetContentGeneration() const { return Owner->ContentGeneration; }
+	tjs_int GetStorageIndex() const { return StorageIndex; }
 #endif
 
 private:

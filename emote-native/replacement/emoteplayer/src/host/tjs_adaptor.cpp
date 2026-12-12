@@ -53,13 +53,7 @@ void TjsD3DAdaptor::captureCanvas(iTJSDispatch2* target_layer) {
         last_state_hash_ = 0;
         last_direct_texture_ = 0;
         frame_.rgba.clear();
-        frame_.dst_rect = Rect{};
-        frame_.width = 0;
-        frame_.height = 0;
-        frame_.surface = Surface{};
-        frame_.has_surface = false;
-        frame_.has_pixels = true;
-        ++frame_.generation;
+        frame_.PublishPixels(Rect{}, true, false, false);
     }
 
     const int lw = static_cast<int>(native->GetImageWidth());
@@ -150,7 +144,7 @@ void TjsD3DAdaptor::captureCanvas(iTJSDispatch2* target_layer) {
         const bool effective_delta = same_target && frame_.is_delta;
         const Status status = LayerSurfaceSink::BlitRgbaRegionToLayer(
             native, pixels, frame_.width, frame_.height, frame_.dst_rect, frame_.bottom_up,
-            &prev_dirty_, prev_dirty_valid_, effective_delta, frame_.is_bgra);
+            &prev_dirty_, prev_dirty_valid_, effective_delta, frame_.is_bgra, frame_.tile_width);
         if (status.ok()) {
             prev_dirty_valid_ = true;
             last_blitted_generation_ = frame_.generation;

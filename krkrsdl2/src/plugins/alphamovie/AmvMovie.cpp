@@ -118,6 +118,22 @@ std::shared_ptr<const Frame> Movie::Decode(uint32_t index) {
 }
 
 void Movie::ClearDecoded() { cache_.clear(); cacheBytes_ = 0; }
+void Movie::RetainForSeek(uint32_t first, uint32_t count, bool loop) {
+    // KAG writes frame after showing a late frame. FRAMs are independently
+    // decoded and immutable, so keep the overlap with the next preload range.
+    // Never carry frames across Movie instances, explicit clear, or stop.
+    for (auto it = cache_.begin(); it != cache_.end();) {
+        const auto index = (*it)->index;
+        const auto distance = index >= first ? index - first :
+            (loop ? info_.count - first + index : count);
+        if (distance < count) {
+            ++it;
+        } else {
+            cacheBytes_ -= (*it)->rgba.size();
+            it = cache_.erase(it);
+        }
+    }
+}
 size_t Movie::FrameBytes(uint32_t index) const {
     Require(index < records_.size(), "AMV frame out of range");
     return size_t(records_[index].width) * records_[index].height * 4;
@@ -149,7 +165,8 @@ void Player::Seek(int64_t frame) {
     Require(bool(movie_), "AlphaMovie.frame requires an opened movie");
     Require(frame >= 0 && uint64_t(frame) < movie_->GetInfo().count, "AMV seek out of range");
     cursor_ = static_cast<uint32_t>(frame); decoded_ = frame;
-    ClearDecoded();
+    movie_->RetainForSeek(cursor_, std::min(preload_, 8), loop_);
+    if (next_) next_->ClearDecoded();
 }
 void Player::SetPreload(int value) {
     Require(value >= 0 && value <= 1024, "invalid AMV preloadSamples");

@@ -270,6 +270,18 @@ void TVPLoadPNG(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback si
 
 
 		bool do_convert_rgb_gray = false;
+#ifdef __SWITCH__
+		// A complete opaque palette maps every possible index to a final
+		// pixel. Fold channel order and the alpha filler into that lookup.
+		png_colorp colors = nullptr;
+		int colorCount = 0;
+		png_byte pixels[256][4];
+		const bool expandPalette = (mode == glmNormal || mode == glmNormalRGBA) &&
+			color_type == PNG_COLOR_TYPE_PALETTE && bit_depth == 8 &&
+			interlace_type == PNG_INTERLACE_NONE && keyidx == -1 &&
+			!png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS) &&
+			png_get_PLTE(png_ptr, info_ptr, &colors, &colorCount) && colorCount == 256;
+#endif
 
 		if(mode == glmPalettized)
 		{
@@ -305,6 +317,19 @@ void TVPLoadPNG(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback si
 				color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
 				png_set_strip_alpha(png_ptr);
 		}
+#ifdef __SWITCH__
+		else if(expandPalette)
+		{
+			for(int index = 0; index < colorCount; ++index)
+			{
+				const png_color &color = colors[index];
+				pixels[index][0] = mode == glmNormalRGBA ? color.red : color.blue;
+				pixels[index][1] = color.green;
+				pixels[index][2] = mode == glmNormalRGBA ? color.blue : color.red;
+				pixels[index][3] = 0xff;
+			}
+		}
+#endif
 		else
 		{
 			// glmNormal
@@ -391,6 +416,22 @@ void TVPLoadPNG(void* formatdata, void *callbackdata, tTVPGraphicSizeCallback si
 				image = new tjs_uint8[rowbytes];
 			}
 #if 1
+#ifdef __SWITCH__
+			if(expandPalette)
+			{
+				image = new tjs_uint8[png_get_rowbytes(png_ptr, info_ptr)];
+				for(i = 0; i < height; ++i)
+				{
+					auto *row = static_cast<tjs_uint8 *>(scanlinecallback(callbackdata, i));
+					if(!row) break;
+					png_read_row(png_ptr, image, NULL);
+					for(png_uint_32 x = 0; x < width; ++x)
+						memcpy(row + x * 4, pixels[image[x]], 4);
+					scanlinecallback(callbackdata, -1);
+				}
+			}
+			else
+#endif
 			if( !do_convert_rgb_gray ) {
 				for(i=0; i<height; i++) {
 					void *scanline = scanlinecallback(callbackdata, i);

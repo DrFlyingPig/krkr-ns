@@ -34,6 +34,7 @@ public:
     std::shared_ptr<const Frame> Decode(uint32_t index);
     size_t FrameBytes(uint32_t index) const;
     void ClearDecoded();
+    void RetainForSeek(uint32_t first, uint32_t count, bool loop);
     size_t CachedBytes() const { return cacheBytes_; }
     static constexpr size_t CacheLimit = 32u * 1024u * 1024u;
 private:
@@ -51,8 +52,8 @@ private:
 };
 
 // The original frame property reports the decoder cursor (including preload),
-// while showNextImage returns the zero-based displayed index. Seeking flushes
-// the queue; play restarts at zero, stop retains the current file and cursor.
+// while showNextImage returns the zero-based displayed index. Seeking resets
+// the cursor; play restarts at zero, stop retains the current file and cursor.
 class Player {
 public:
     void Open(std::unique_ptr<Input> input);

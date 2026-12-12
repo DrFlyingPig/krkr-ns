@@ -134,6 +134,9 @@ struct PsbDocument {
 struct PsbReadOptions {
     const CipherProfile* cipher = nullptr;
     bool verify_structure = true;
+    // Borrowed for Parse only. Supplied by the host after a successful
+    // application callback, empty for normal file and memory reads.
+    ByteView header_before_callback;
 };
 
 class PsbReader {

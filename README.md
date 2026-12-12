@@ -39,44 +39,62 @@ KRKR-ns 是面向 Nintendo Switch 的吉里吉里（KiriKiri / KRKR）视觉小�
 3. **模拟器**：直接加载 NRO；下文的 SD 卡路径对应模拟器的虚拟 SD 卡目录。
 4. 将游戏放到 `sdmc:/switch/KRKR-ns/Game/<GameFolder>/`，按上述规则命名，并保留资源之间的目录结构与脚本引用。在启动器选中游戏，按 `A` 开始；按 `X` 可选择启动用的 `.xp3`。同目录的其他 `.xp3` 会作为资源包挂载，下次启动会优先使用上次选择的入口。
 5. 存档默认按游戏目录分开保存于 `sdmc:/switch/KRKR-ns/saves/<GameFolder>/`；同一游戏目录下的多个启动包共用该存档目录。
-6. 自定义图片放到 `sdmc:/switch/KRKR-ns/Artwork/`。选中游戏后打开图片设置，分别为预览图和头像选择游戏图片或自定义图片，确认后会自动保存。
+6. 自定义图片放到 `sdmc:/switch/KRKR-ns/Artwork/`。在游戏库选中游戏后按 `X`，再按方向键 `→` 打开图片设置，分别为预览图和头像选择游戏图片或自定义图片，确认后会自动保存。
 
 > **启动入口**：目前启动器需要 `.xp3` 入口，仅有展开的 `startup.tjs`、没有 `.xp3` 的游戏还不能直接从游戏库启动。
 >
 > **显示名称**：可在 `sdmc:/switch/KRKR-ns/Names.tjs` 中设置 `gameAliases["Game01"] = "中文显示名称";`，只改变游戏库中的名称。
 
-渲染配置沿用 Kirikiroid2 的 XML：优先读取游戏目录的 `Kirikiroid2Preference.xml`，未设置的项再读取 `sdmc:/switch/kirikiroid2/.preference/GlobalPreference.xml`。`renderer` 默认 `software`，`fps_limit` 默认 `60`。默认渲染为**混合模式**：帧合成走 CPU，仅 E-mote 立绘改用 GPU 光栅（立绘场景收益最大，对话保持 CPU 合成，也不会有 GPU 合成丢图层的问题）；显式写 `renderer=software` 或放 `sdmc:/switch/KRKR-ns/renderer-cpu.txt` 可退回纯 CPU，放 `renderer-gl.txt` 则启用完整 GPU 合成（未支持的绘制仍回退 CPU）。配置示例：`<Preference><Item key="renderer" value="software"/><Item key="fps_limit" value="60"/></Preference>`。
+**存档兼容性**　升级前建议备份整个 `saves` 目录。引擎识别出已有的标准 BMP 或 KDT 存档后，支持自动选择格式的游戏会继续沿用原格式，无需手动转换。部分游戏使用 DataPack 保存进度或语音设置。加密存档能否与 PC 版互读，取决于游戏的格式和参数。
+
+**渲染设置**　默认由 CPU 合成画面，原生 E-mote 使用 OpenGL ES 绘制，帧率上限为 60。建议先用默认设置。引擎优先读取游戏目录中的 `Kirikiroid2Preference.xml`，未设置的项目再读取 `sdmc:/switch/kirikiroid2/.preference/GlobalPreference.xml`。例如，`<Preference><Item key="fps_limit" value="30"/></Preference>` 可将上限设为 30。
+
+完整 GPU 合成仍属实验功能。可在 `sdmc:/switch/KRKR-ns/` 下创建 `renderer-gl.txt` 全局启用，或在 `gpu-compose-games.txt` 中每行写一个游戏目录名，单独启用。遇到图层缺失或画面异常时，移除对应的文件或名单条目，重启游戏。仅在 XML 中设置 `renderer=opengl` 仍使用默认混合模式。
 
 > 诊断日志保存在 `sdmc:/switch/KRKR-ns/log/`，自动保留最近 3 份。
 >
-> 自行构建需准备 devkitPro / devkitA64、Switch 依赖库、CMake/Ninja 和 FFmpeg，并按本地环境配置脚本中的工具路径。FFmpeg 构建脚本见 [build_ffmpeg_switch.sh](tools/build_ffmpeg_switch.sh)；运行 `build_nro.sh` 生成 `build-switch/krkrsdl2.nro`，加 `--no-emu-copy` 可跳过模拟器复制。
+> 自行构建需准备 devkitPro / devkitA64、Switch 依赖库（包括 liblz4、libwebp 和 libpng）、CMake/Ninja 和 FFmpeg，并按本地环境配置脚本中的工具路径。FFmpeg 构建脚本见 [build_ffmpeg_switch.sh](tools/build_ffmpeg_switch.sh)。运行 `build_nro.sh` 生成 `build-switch/krkrsdl2.nro`，加 `--no-emu-copy` 可跳过模拟器复制。
+
+## 手柄操作
+
+支持掌机按键、成对 Joy-Con、Pro 手柄和单只 Joy-Con 横握。在 Switch 的「手柄 → 更改握法／顺序」中登记横握时，按单只 Joy-Con 的 `SL + SR`。启动器按 `+` 或 `−` 可打开操作说明。 [任天堂 Joy-Con 握法说明](https://support.nintendo.com/jp/switch/controller/joycon.html)
+
+| 场景 | 默认操作 |
+| --- | --- |
+| 游戏库 | 方向键或左摇杆选择，`L / R` 或左右翻页，`A` 开始，`B` 在首页打开退出确认、在子页返回，`X` 启动选项，`Y` 重新扫描 |
+| 游戏内 | 左摇杆移动光标，`A / B` 对应鼠标左键／右键，`X / Y` 对应回车／空格，`+` 对应 Esc |
+| 游戏内导航和滚动 | 方向键对应键盘方向键。右摇杆上下滚动，`L / R` 向上／向下滚动一格 |
+| 游戏快捷键 | 按住 `ZR` 或左摇杆按键发送 Ctrl 快进，`−` 发送 F5 快速存档，`ZL` 或右摇杆按键发送 F7 快速读档 |
+| 引擎弹出菜单 | 方向键或左摇杆选择，`A` 确认，`B` 或 `+` 返回 |
+
+单只 Joy-Con 横握时，右、下、上、左四个面键依次对应 `A / B / X / Y`，`SL / SR` 对应 `L / R`，按住摇杆按键可快进。横握的 `+` 或 `−` 在游戏内对应 Esc。游戏是否响应方向键、滚轮及快捷键，由各作品的脚本决定。
 
 ## ✅ 已实现功能
 
 
 **游戏库与界面**
 
-- 浅色游戏库界面，支持手柄和触摸操作；A 确认、B 返回，支持翻页、启动文件选择和重新扫描。
+- 浅色游戏库支持手柄和触摸操作，可翻页、选择启动文件和重新扫描游戏。
 - 自动选择并记住游戏的启动文件，支持自定义游戏显示名称。
 - 浏览和切换游戏时不扫描游戏资源，点击「开始游戏」后再加载。
 - 可从游戏图片或 SD 卡自定义图片中选择预览图和头像，支持分页浏览、自动裁剪和恢复默认；选择结果会保存，重启后仍可使用。
-- 游戏结束后返回启动器，可继续选择其他游戏；启动内存不足时提供提示和重试入口。
+- 游戏结束或启动脚本出错后可返回游戏库。启动内存不足时提供提示和重试入口。
 
 **游戏运行与存档**
 
 - 支持常见 KRKR / KAG 游戏，以及游戏目录中的多个资源包。
 - 支持游戏设置、选项和确认弹窗，快速存档、读档可以正常处理确认操作；具体可用功能仍取决于游戏兼容性。
 - 为使用 MenuItem 的游戏提供弹出菜单，支持子菜单、勾选与单选项、禁用/隐藏状态、每个窗口独立菜单和快捷键，可用手柄、键盘和触摸操作。
-- 各游戏存档分开保存，连续快速存档时可正常轮换备份。
+- 各游戏存档分开保存，快速存档时轮换备份，覆盖存档后刷新对应的缩略图。
+- 支持 DataPack 存档和设置读写，包括压缩、加密、摘要、附件及 JPEG 和 PNG 缩略图。
 - 支持补丁和翻译资源优先加载，按目录查找资源，避免不同目录的同名图片被误用。
 - 改善中文、日文脚本和字体兼容性；提供解密脚本的游戏，可尝试通过该脚本读取加密资源包。
 
 **画面、动画与音视频**
 
 - 支持背景、立绘、文字、选项和常见转场，按游戏画面比例显示。
-- 支持 E-mote 动态立绘，改善有限动画结束后返回标题的流畅度。
-- 修复部分 E-mote 动画的图层错位、遮罩越界和乘算显示错误。
-- 支持 AlphaMovie 透明动画的播放、循环和跳帧。
+- 原生 E-mote 支持动态立绘和标题动画，兼容部分 PSB v4 和 MDF 压缩模型。非循环动画可自然播完，允许跳过时可点击推进到动画同步点。
+- 支持 AlphaMovie 透明动画的播放、循环和跳帧，跳转时可复用已解码的画面。
 - 内置原生 LayerExRaster 插件，支持游戏脚本调用的波纹图像效果，改善相关剧情转场的兼容性。
 - 音乐与语音支持 WAV、OGG、Opus 和部分 AAC/M4A、MP3 音频，兼容扩展名与实际内容不一致的语音资源；视频支持部分 WMV、MP4、MPEG 格式，可从游戏目录或资源包播放，并支持音量调整。
 - 视频支持按时间或帧跳转、指定片段循环，适用于独立视频画面与图层视频；跳转后保留播放或暂停状态。
@@ -89,13 +107,14 @@ KRKR-ns 是面向 Nintendo Switch 的吉里吉里（KiriKiri / KRKR）视觉小�
 - 缓存已显示的文字、图片和游戏资源，减少重复读取与绘制，改善游戏库切换和菜单响应。
 - 普通内存整理时复用资源索引，减少切换画面时的重复扫描；散装资源目录变化、移除搜索路径及内存不足时会重新建立索引。
 - Switch 根据进程内存和参考版的 `memusage` 设置计算资源缓存预算；带 XP3 提取过滤器的中小文件先完整读取，再供解码器使用。
-- 图片缓存默认关闭；游戏启用后可按游戏提供的图片列表在后台依次预读，与普通异步图片请求共用队列，退出游戏时回收未完成任务。
+- 完整内存模式下，内存允许时自动缓存部分 XP3 包内图片。游戏明确设置或关闭缓存后，以游戏设置为准。可在 `sdmc:/switch/KRKR-ns/` 下创建 `no-imagecache.txt` 停用自动缓存。
+- 加快部分调色板 PNG 的解码，续玩时可提前加载部分游戏的存档场景背景。首次打开大图或频繁自动存档时仍可能短暂停顿。
+- 游戏已识别新指针位置并更新画面后，可提前响应按下操作，减少点击等待。
 - OpenGL 模式下，同步加载的图片由位图、图层与图片缓存共享纹理资源，隐藏图层也可提前准备；需要修改像素或驱动不支持时沿用 CPU 路径。
-- 减少大面积 E-mote 动画的重复计算；Switch 按参考项目的帧节奏和调用线程顺序执行软件绘图。
+- E-mote 在画面局部变化时只读回变化区域，减少大幅动画在图层间的重复复制。
 - 软件渲染会话请求系统 CPU 加速模式，OpenGL 会话使用常规性能模式；内部维护定时器随主循环推进，完整帧处理后再按配置帧率等待。
 - 纯 CPU 位图访问跳过 GPU 同步锁；Switch 图片解码使用带原生 ARM NEON 支持的 libpng，双线性缩放中的加算 Alpha 混合和仿射定透明度混合也使用原生 NEON。
 - OpenGL 模式下，驱动支持时，普通图层按绘制顺序直接合成到常驻 GPU 画布；带整体透明度的普通图层组先合成子层，再统一应用透明度，复用临时 GPU 纹理。转场及特殊混合方式保留原有处理。
-- OpenGL 模式的 E-mote 复用 GPU 纹理，按画面变化区域回读像素，减少 GPU 与 CPU 之间的数据交换；驱动能力验证失败时自动回退原有回读路径。
 - 检查图片读取和解码错误，无法预览的图片会显示提示，也可改用自定义图片。
 - 修复部分影片播放中的音频断流，完善片尾音频处理和播放资源释放。
 - 修复 Switch 音频缓冲等待停滞导致的部分 OP 播放卡住。
@@ -105,14 +124,15 @@ KRKR-ns 是面向 Nintendo Switch 的吉里吉里（KiriKiri / KRKR）视觉小�
 
 ## 🗂 架构
 
-项目由启动器、引擎核心、Switch 平台适配、内置插件和脚本兼容层组成，各部分职责如下：
+下表中的 `data/`、`external/` 和 `src/` 均位于 `krkrsdl2/` 目录内。
 
 | 部分 | 主要职责 |
 | --- | --- |
 | 启动器 | `data/startup.tjs` 提供游戏列表、启动选择和预览图界面；`LauncherArtwork` 模块负责扫描图片、生成缩略图和保存选择。 |
-| 引擎核心 | `external/krkrz/` 提供 TJS2 脚本执行、图层与位图、资源归档等公共逻辑；资源路径查找位于 `base/StorageIntf.cpp`。 |
+| 引擎核心 | `external/krkrz/` 负责 TJS2 脚本、图层与位图、资源归档和 DataPack 存档。 |
 | Switch 平台适配 | `src/core/` 对接窗口、输入、绘制、文件系统和音频；使用 SDL2 与 libnx 适配 Switch，FAudio 负责音频输出，FFmpeg 负责视频、视频音轨及独立音频的后备解码。 |
-| 内置插件 | `src/plugins/` 提供 E-mote、AlphaMovie、LayerExRaster、文字绘制和脚本解析等功能，编译进 NRO，由引擎注册或按需启用；AlphaMovie 独立解码透明动画并输出到图层。 |
+| 原生 E-mote | `emote-native/replacement/emoteplayer/` 读取模型、计算动画并将绘制结果交给游戏图层。 |
+| 内置插件 | `src/plugins/` 提供 AlphaMovie、LayerExRaster、文字绘制和脚本解析等功能，随 NRO 编译。 |
 | 脚本兼容层 | `compat-patches/system/` 提供平台兼容脚本，随启动器和字体一起打包进 RomFS；SD 卡上的兼容补丁可覆盖内置版本。 |
 
 启动器和游戏共用同一套引擎。浏览游戏库时只更新界面；开始游戏后才加载入口和资源包。游戏结束后重建引擎状态，再回到启动器。
@@ -136,7 +156,7 @@ KRKR-ns/
 │   │   ├── core/environ/sdl2/      # 应用生命周期、事件、线程和系统信息
 │   │   ├── core/msg/sdl2/          # 消息与对话框
 │   │   ├── core/utils/sdl2/        # 剪贴板等平台工具
-│   │   ├── plugins/                # E-mote、AlphaMovie、LayerExRaster、文字与存档等插件
+│   │   ├── plugins/                # AlphaMovie、LayerExRaster、文字与存档等插件
 │   │   ├── resources/nswitch/      # NRO 图标等平台资源
 │   │   └── config/                 # 构建使用的源码清单
 │   ├── data/
@@ -145,9 +165,11 @@ KRKR-ns/
 │   │   └── notosanssc.ttf          # 内置中文字体
 │   ├── CMakeLists.txt              # Switch 构建配置
 │   └── meson.build                 # 上游构建配置
+├── emote-native/replacement/emoteplayer/  # Switch 原生 E-mote
 ├── compat-patches/system/          # 打包进 RomFS 的 TJS 兼容脚本
 ├── tools/                          # FFmpeg 依赖构建脚本与补丁
-├── out/                            # 本地 FFmpeg 依赖和发布 NRO，不纳入版本控制
+├── out/                            # 本地 FFmpeg 依赖和调试符号
+├── build-switch/                   # 本地构建目录，包含 krkrsdl2.nro
 └── build_nro.sh                    # 构建、NRO 打包与模拟器部署入口
 ```
 
@@ -156,6 +178,6 @@ KRKR-ns/
 
 本项目自身代码沿用 [krkrsdl2 的 MIT 许可](LICENSE)。引用的上游与第三方组件（krkrz、FAudio、SDL2、FFmpeg、simde、zlib、FreeType、libjpeg-turbo、libpng、libogg/libvorbis、libopus 等）各自保留原始许可证与归属，见组件目录内的 LICENSE/COPYING 文件；TinyXML2 保留其源码头部的 zlib 许可。
 
-E-mote、AlphaMovie 与 LayerExRaster 的移植来源许可分别见 [E-mote 许可](krkrsdl2/src/plugins/emoteplayer/UPSTREAM-LICENSE.txt)、[AlphaMovie 许可](krkrsdl2/src/plugins/alphamovie/LICENSE.krkrsdl3) 和 [LayerExRaster 许可](krkrsdl2/src/plugins/layerexraster/LICENSE.krkrsdl3)；FFmpeg 的源码版本与构建选项见 [build_ffmpeg_switch.sh](tools/build_ffmpeg_switch.sh)。
+DataPack 使用 LZ4 和 xxHash，见[第三方许可声明](krkrsdl2/external/krkrz/base/DataPack.NOTICES.txt)。旧版 E-mote、AlphaMovie 和 LayerExRaster 的来源许可分别见 [E-mote 许可](krkrsdl2/src/plugins/emoteplayer/UPSTREAM-LICENSE.txt)、[AlphaMovie 许可](krkrsdl2/src/plugins/alphamovie/LICENSE.krkrsdl3) 和 [LayerExRaster 许可](krkrsdl2/src/plugins/layerexraster/LICENSE.krkrsdl3)。FFmpeg 的源码版本与构建选项见 [build_ffmpeg_switch.sh](tools/build_ffmpeg_switch.sh)。
 
 **本项目不包含、也不分发任何商业游戏资源。**

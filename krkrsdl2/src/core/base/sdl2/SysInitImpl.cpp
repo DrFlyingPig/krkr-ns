@@ -1096,6 +1096,15 @@ void krkrsdl2_apply_reference_memory_settings(const char* usage, const char* sou
 	TVPSetGraphicCacheLimit(0);
 	TVPTotalPhysMemory = policy.assumedBytes;
 	TVPGraphicCacheSystemLimit = cache;
+	// Keep the script cache opt-in. On full-memory launches allow a bounded
+	// cache of unfiltered archive decodes until the first explicit setting.
+	if (policy.assumedBytes > 512ULL * 1024 * 1024 && cache &&
+		TVPSwitchMemoryBudget.Applet == AppletType_Application) {
+		if (FILE *disabled = fopen(KRKRNS_BASE_A "/no-imagecache.txt", "rb"))
+			fclose(disabled);
+		else
+			TVPBeginArchiveImageCache();
+	}
 	if (TJSObjectHashBitsLimit > policy.hashBitsCeiling)
 		TJSObjectHashBitsLimit = policy.hashBitsCeiling;
 	// Reference XP3 caches only segments smaller than 1 MiB, up to 1 MiB

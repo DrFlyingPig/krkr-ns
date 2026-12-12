@@ -2,6 +2,9 @@
 
 #include "../core/model_loader.h"
 #include "compressed_source.h"
+#if defined(KRKRNS_EMOTE_ENGINE_HOST)
+#include "KrkrNSPerf.h"
+#endif
 
 #include <fstream>
 #include <iterator>
@@ -10,13 +13,19 @@
 namespace emoteplayer {
 namespace host {
 
-Result<LoadedModel> LoadExpandedModelBytes(std::vector<std::uint8_t> bytes) {
+Result<LoadedModel> LoadExpandedModelBytes(std::vector<std::uint8_t> bytes,
+                                           ByteView header_before_callback) {
     using ResultT = Result<LoadedModel>;
     if (bytes.empty()) {
         return ResultT::Error(Code::InvalidArgument, "PSB payload is empty");
     }
+#if defined(KRKRNS_EMOTE_ENGINE_HOST)
+    KrkrNSPerfScope build(KrkrNSPerfOp::EmoteBuildTree, bytes.size());
+#endif
     MemoryByteSource source(bytes.data(), bytes.size());
-    Result<PsbDocument> parsed = PsbReader::Parse(source);
+    PsbReadOptions options;
+    options.header_before_callback = header_before_callback;
+    Result<PsbDocument> parsed = PsbReader::Parse(source, options);
     if (!parsed.ok()) {
         return ResultT::Error(parsed.status.code, parsed.status.message);
     }

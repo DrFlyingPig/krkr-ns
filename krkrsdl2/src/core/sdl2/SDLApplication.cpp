@@ -29,6 +29,7 @@
 #include "XP3Archive.h"
 #include "SevenZipArchive.h"
 #include "SDLBitmapCompletion.h"
+#include "PointerButtonDelay.h"
 #ifdef __SWITCH__
 #include "host/emote_lifecycle.h"
 #include "SDLBitmapCompositor.h"
@@ -446,11 +447,32 @@ void krkrsdl2_frame_tick() { krkrns_frame_counter_value++; }
 tjs_uint64 krkrsdl2_frame_counter() { return krkrns_frame_counter_value; }
 tjs_uint64 krkrsdl2_content_frame_counter() { return krkrns_content_frame_counter_value; }
 
+// A game can do most of the work on button-down, before the existing
+// release-to-present sample starts. Only arm after posting the button:
+// a hover-only frame during pointer deferral must not finish the sample.
+static struct {
+	bool pending = false;
+	bool deferred = false;
+	bool released = false;
+	Uint32 down = 0;
+	Uint32 posted = 0;
+	tjs_uint64 content = 0;
+} krkrnsPress;
+
 void krkrsdl2_prof_accum_present(double ms)
 {
 	g_krkrns_prof.present_ms += ms;
 	krkrsdl2_frame_tick();
 	krkrsdl2_perf_present();
+	if (krkrnsPress.pending)
+	{
+		const Uint32 now = SDL_GetTicks();
+		KRKRNS_LOG_DEFERRED("[perf-press] down-to-post=%ums post-to-present=%ums total=%ums deferred=%d released=%d content-update=%d",
+			unsigned(krkrnsPress.posted - krkrnsPress.down), unsigned(now - krkrnsPress.posted),
+			unsigned(now - krkrnsPress.down), int(krkrnsPress.deferred), int(krkrnsPress.released),
+			int(krkrnsPress.content != krkrns_content_frame_counter_value));
+		krkrnsPress.pending = false;
+	}
 }
 
 void krkrsdl2_prof_emote_progress(double ms)
@@ -1337,7 +1359,7 @@ protected:
 	   window_receive_event_input).  frameStartMouse* is the cursor as the last
 	   frame left it, i.e. what that logic has already looked at. */
 	std::vector<SDL_Event> deferredPointerButtons;
-	Uint32 deferredPointerDue;
+	krkrns::PointerButtonDelay pointerDelay;
 	int frameStartMouseX;
 	int frameStartMouseY;
 	bool redispatchingPointer;
@@ -1644,7 +1666,6 @@ TVPWindowWindow::TVPWindowWindow(tTJSNI_Window *w)
 	this->lastMouseY = 0;
 	this->declaredClientW = 0;
 	this->declaredClientH = 0;
-	this->deferredPointerDue = 0;
 	this->frameStartMouseX = 0;
 	this->frameStartMouseY = 0;
 	this->redispatchingPointer = false;
@@ -2429,6 +2450,7 @@ void TVPWindowWindow::GetCursorPos(tjs_int &x, tjs_int &y)
 	y = this->lastMouseY;
 	if (this->window != SDL_GetMouseFocus())
 	{
+		this->pointerDelay.cancelFastPath();
 		return;
 	}
 	tjs_int new_x = 0;
@@ -2449,6 +2471,7 @@ void TVPWindowWindow::GetCursorPos(tjs_int &x, tjs_int &y)
 				y -= this->hostDst.y;
 			}
 			this->TranslateWindowToDrawArea(x, y);
+			this->pointerDelay.observeCursor(x, y);
 			return;
 		}
 #endif
@@ -2473,9 +2496,11 @@ void TVPWindowWindow::GetCursorPos(tjs_int &x, tjs_int &y)
 	}
 	x = new_x;
 	y = new_y;
+	this->pointerDelay.observeCursor(x, y);
 }
 void TVPWindowWindow::SetCursorPos(tjs_int x, tjs_int y)
 {
+	this->pointerDelay.cancelFastPath();
 	this->RestoreMouseCursor();
 	if (!this->window)
 	{
@@ -3464,6 +3489,7 @@ void TVPWindowWindow::TickBeat()
 #ifdef __SWITCH__
 	TVPWindowWindow *presenter = this->PresentationOwner();
 	const bool presentationOwner = presenter == this;
+	const auto contentBefore = krkrns_content_frame_counter_value;
 	// The pad cursor is drawn after the cached game texture. A change to
 	// it alone must not run the surface upload or consume composition damage.
 	const bool reuseCachedFrame = this->needsCursorPresentation && !this->needsGraphicUpdate &&
@@ -4098,7 +4124,10 @@ const int sw = this->surface->w;
 				}
 #endif
 #ifdef __SWITCH__
-				this->PresentCompletedFrame(gpuPresented, presentationOwner);
+				if (this->PresentCompletedFrame(gpuPresented, presentationOwner) &&
+					presentationOwner && this == _currentWindowWindow &&
+					contentBefore != krkrns_content_frame_counter_value)
+					this->pointerDelay.presentedContent();
 #else
 				if (!gpuPresented) {
 					KrkrNSPerfScope perfPresent(KrkrNSPerfOp::Present);
@@ -5022,6 +5051,16 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 	// until the game has had a frame with the new position; a click that lands
 	// where the cursor already was (an ordinary mouse) stays immediate.
 	const bool isPointerButton = (event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP);
+#ifdef __SWITCH__
+	if (event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
+		!this->redispatchingPointer && krkrsdl2_perf_enabled())
+	{
+		// A fresh press supersedes an idle one with no presentation. This
+		// local event copy also carries the timestamp through deferral.
+		krkrnsPress.pending = false;
+		if (!event.button.timestamp) event.button.timestamp = SDL_GetTicks();
+	}
+#endif
 	if (isPointerButton)
 	{
 		// Probe: a click that does nothing is the hardest thing to read from a
@@ -5036,20 +5075,34 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 	// behaviour can be told apart from a game's own problem in one run.
 	static const bool clickDelayDisabled =
 		TVPIsExistentStorage(ttstr(TJS_W("sdmc:/switch/KRKR-ns/no-click-delay.txt")));
+	const auto buttonTick = isPointerButton ? SDL_GetTicks() : 0u;
 	if (!clickDelayDisabled && !this->redispatchingPointer && isPointerButton &&
 		(!this->deferredPointerButtons.empty() ||
+		 this->pointerDelay.holdingRelease(buttonTick) ||
 		 event.button.x != this->frameStartMouseX || event.button.y != this->frameStartMouseY))
 	{
 		this->lastMouseX = event.button.x;
 		this->lastMouseY = event.button.y;
 		this->TranslateWindowToDrawArea(this->lastMouseX, this->lastMouseY);
 		this->deferredPointerButtons.push_back(event);
-		if (this->deferredPointerDue == 0)
+		if (this->deferredPointerButtons.size() == 1)
 		{
-			// 20ms is longer than the engine's finest timer (16ms), so the
-			// game's own per-frame pass is guaranteed to run in between.
-			this->deferredPointerDue = SDL_GetTicks() + 20;
+			if (!this->pointerDelay.holdingRelease(buttonTick))
+			{
+				// Only advance an isolated game press. A trace probe also reads
+				// the cursor, so it cannot establish that the game polled it.
+				bool eligible = false;
+#ifdef __SWITCH__
+				extern bool krkrsdl2_game_mode;
+				eligible = krkrsdl2_game_mode && this == _currentWindowWindow &&
+					event.type == SDL_MOUSEBUTTONDOWN && event.button.button == SDL_BUTTON_LEFT &&
+					!this->hostWindow && !this->in_mode_ && !this->hosted_modal_child() &&
+					!krkrsdl2_cursor_trace_enabled();
+#endif
+				this->pointerDelay.begin(buttonTick, this->lastMouseX, this->lastMouseY, eligible);
+			}
 		}
+		else this->pointerDelay.cancelFastPath();
 		return true;
 	}
 #ifdef __SWITCH__
@@ -5153,9 +5206,16 @@ bool TVPWindowWindow::window_receive_event_input(SDL_Event event)
 									this->TJSNativeInstance->NotePointerInput();
 #endif
 								TVPPostInputEvent(new tTVPOnMouseDownInputEvent(this->TJSNativeInstance, this->lastMouseX, this->lastMouseY, btn, s));
+#ifdef __SWITCH__
+								if (event.button.button == SDL_BUTTON_LEFT && krkrsdl2_perf_enabled())
+									krkrnsPress = {true, this->redispatchingPointer, false,
+										event.button.timestamp, SDL_GetTicks(), krkrns_content_frame_counter_value};
+#endif
 								break;
 							case SDL_MOUSEBUTTONUP:
 #ifdef __SWITCH__
+								if (event.button.button == SDL_BUTTON_LEFT && krkrnsPress.pending)
+									krkrnsPress.released = true;
 								// A pad right click should only reach the game's right-button handler.
 								if (event.button.which == SwitchPadMouseId && event.button.button == SDL_BUTTON_RIGHT)
 								{
@@ -5423,7 +5483,7 @@ void TVPWindowWindow::switch_cancel_gamepad_input(gp::Buttons buttons)
 	deferred.erase(std::remove_if(deferred.begin(), deferred.end(), [mouse](const SDL_Event &event) {
 		return event.button.which == SwitchPadMouseId && (mouse & SDL_BUTTON(event.button.button));
 	}), deferred.end());
-	if (deferred.empty()) this->deferredPointerDue = 0;
+	if (deferred.empty()) this->pointerDelay = {};
 	// A regular mouse-up also generates a click in the engine. Release the
 	// capture directly when a controller disappears or focus changes.
 	if (switchPad.mouseButtons & mouse)
@@ -6074,7 +6134,7 @@ void TVPWindowWindow::flush_deferred_pointer_buttons()
 	if (this->isBeingDeleted)
 	{
 		this->deferredPointerButtons.clear();
-		this->deferredPointerDue = 0;
+		this->pointerDelay = {};
 		return;
 	}
 	if (krkrns_menu_is_active())
@@ -6082,16 +6142,21 @@ void TVPWindowWindow::flush_deferred_pointer_buttons()
 		this->menuInputOwnedThisPoll = true;
 		this->discard_menu_pointer_buttons(this->deferredPointerButtons);
 		this->deferredPointerButtons.clear();
-		this->deferredPointerDue = 0;
+		this->pointerDelay = {};
 		return;
 	}
-	if (this->deferredPointerDue != 0 && SDL_GetTicks() < this->deferredPointerDue)
-	{
+	bool eligible = false;
+#ifdef __SWITCH__
+	const auto &first = this->deferredPointerButtons.front();
+	eligible = this->deferredPointerButtons.size() == 1 &&
+		first.type == SDL_MOUSEBUTTONDOWN && first.button.button == SDL_BUTTON_LEFT &&
+		this == _currentWindowWindow && !this->hostWindow && !this->in_mode_ &&
+		!this->hosted_modal_child() && this->window == SDL_GetMouseFocus();
+#endif
+	if (!this->pointerDelay.ready(SDL_GetTicks(), this->frameStartMouseX, this->frameStartMouseY, eligible))
 		return;
-	}
 	std::vector<SDL_Event> pending;
 	pending.swap(this->deferredPointerButtons);
-	this->deferredPointerDue = 0;
 	this->redispatchingPointer = true;
 	for (size_t i = 0; i < pending.size(); i += 1)
 	{
@@ -7158,6 +7223,7 @@ void krkrsdl2_release_leftover_windows()
 // Runs on the main loop (see Application::Run) after a quit request.
 void krkrsdl2_return_to_launcher()
 {
+	krkrnsPress.pending = false;
 	// End the software session before destroying any GPU lease: releasing
 	// E-mote during teardown must not restore FastLoad in the launcher.
 	krkrsdl2_resource_policy_end_session();

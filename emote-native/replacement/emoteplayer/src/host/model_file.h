@@ -30,7 +30,8 @@ Result<LoadedModel> LoadModelFile(const std::string& path);
 // Raw or container-wrapped bytes supplied by the host.
 Result<LoadedModel> LoadModelBytes(std::vector<std::uint8_t> bytes);
 // Entry point after container expansion and any application-provided preparation.
-Result<LoadedModel> LoadExpandedModelBytes(std::vector<std::uint8_t> bytes);
+Result<LoadedModel> LoadExpandedModelBytes(std::vector<std::uint8_t> bytes,
+                                           ByteView header_before_callback = {});
 
 } // namespace host
 } // namespace emoteplayer

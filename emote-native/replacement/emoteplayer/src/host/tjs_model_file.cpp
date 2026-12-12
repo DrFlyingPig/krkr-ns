@@ -8,6 +8,7 @@
 #include "tjs_model_callback.h"
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -45,10 +46,19 @@ Result<LoadedModel> LoadModelFromTjs(const ttstr& path, const tTJSVariant& callb
     if (!expanded.ok()) {
         return ResultT::Error(expanded.status.code, expanded.status.message);
     }
-    if (TJS_FAILED(ApplyModelCallback(callback, expanded.value))) {
+    // Keep a copy of just the v4 header. The callback works in place, and
+    // the reader needs to distinguish untouched extension words from edits.
+    std::uint8_t header[56];
+    ByteView before;
+    if (expanded.value.size() >= sizeof(header)) {
+        std::memcpy(header, expanded.value.data(), sizeof(header));
+        before = {header, sizeof(header)};
+    }
+    const auto result = ApplyModelCallback(callback, expanded.value);
+    if (TJS_FAILED(result)) {
         return ResultT::Error(Code::InvalidArgument, "TJS model callback failed");
     }
-    return LoadExpandedModelBytes(std::move(expanded.value));
+    return LoadExpandedModelBytes(std::move(expanded.value), result == TJS_S_OK ? before : ByteView{});
 }
 
 } // namespace host

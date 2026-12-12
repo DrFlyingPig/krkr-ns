@@ -3,41 +3,11 @@
 #include "emoteplayer/surface.h"
 
 #include <cstdint>
-#include <vector>
 
 namespace emoteplayer {
 namespace host {
 
 extern int g_emote_sink_stage;
-
-// Staging buffer used by Motion.D3DAdaptor between player.draw(adaptor) and
-// adaptor.captureCanvas(layer).
-struct CapturedFrame {
-    std::vector<std::uint8_t> rgba;
-    Rect dst_rect{};
-    int width = 0;
-    int height = 0;
-    bool bottom_up = true;
-    bool is_delta = false;
-    bool is_bgra = false;
-    Surface surface{};
-    std::uint64_t generation = 0;
-    bool has_pixels = false;
-    bool has_surface = false;
-
-    void Clear() noexcept {
-        rgba.clear();
-        dst_rect = Rect{};
-        width = 0;
-        height = 0;
-        bottom_up = true;
-        is_delta = false;
-        is_bgra = false;
-        surface = Surface{};
-        has_pixels = false;
-        has_surface = false;
-    }
-};
 
 // Publishes the renderer's frame on a KiriKiri layer (or into a D3DAdaptor's
 // staging buffer when drawing offscreen).
@@ -65,6 +35,7 @@ public:
     Status Present(const Surface& surface, const Rect& dst, float opacity,
                    std::uint64_t generation) override;
     bool needs_cpu_pixels() const override;
+    CapturedFrame* cpu_capture() override { return capture_; }
     bool supports_delta_pixels() const override;
     Status PresentPixels(const std::uint8_t* rgba, int width, int height, bool bottom_up,
                          const Rect& dst, float opacity) override;
@@ -78,7 +49,8 @@ public:
     static Status BlitRgbaRegionToLayer(void* layer, const std::uint8_t* pixels, int buf_width,
                                         int buf_height, const Rect& dst_rect, bool bottom_up,
                                         Rect* prev_dirty, bool prev_dirty_valid,
-                                        bool is_delta = false, bool is_bgra = false);
+                                        bool is_delta = false, bool is_bgra = false,
+                                        int tile_width = 0);
     static Status BindDirectTextureToLayer(void* layer, const Surface& surface);
 
 private:

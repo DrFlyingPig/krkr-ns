@@ -33,6 +33,10 @@
 #include "tjsArray.h"
 #include "tjsDictionary.h"
 #include "ScriptMgnIntf.h"
+#ifdef __SWITCH__
+#include "DataPack.h"
+#include "CharacterSet.h"
+#endif
 #include "StorageIntf.h"
 #include "XP3Archive.h"
 #include "DebugIntf.h"
@@ -838,6 +842,16 @@ void TVPExecuteGameStartupScript(const ttstr &entry, const ttstr &applicationPat
 		catch (...)
 		{
 			if (!TVPIsExistentStorage(TJS_W("System/Initialize.tjs"))) throw;
+#ifdef __SWITCH__
+			// Keep the first failure visible even if fallback initialization
+			// runs into a different error in partially initialized globals.
+			try { throw; }
+			catch (const eTJS &e) {
+				KRKRNS_LOG("[launcher] startup failed before fallback: %s",
+					krkrns_utf8_of(e.GetMessage(), 300).c_str());
+			}
+			catch (...) { KRKRNS_LOG("[launcher] startup failed before fallback"); }
+#endif
 		}
 		if (!TVPStartupSuccess)
 		{
@@ -1752,6 +1766,62 @@ TJS_BEGIN_NATIVE_CONSTRUCTOR_DECL_NO_INSTANCE(/*TJS class name*/Scripts)
 TJS_END_NATIVE_CONSTRUCTOR_DECL(/*TJS class name*/Scripts)
 //----------------------------------------------------------------------
 
+#ifdef __SWITCH__
+TJS_BEGIN_NATIVE_METHOD_DECL(saveDataPack)
+{
+	if (numparams < 2) return TJS_E_BADPARAMCOUNT;
+	if (param[0]->Type() != tvtVoid && param[0]->Type() != tvtString)
+		return TJS_E_INVALIDPARAM;
+	const auto bytes = TVPSaveDataPack(*param[0], *param[1],
+		numparams > 2 ? param[2] : nullptr, numparams > 3 ? param[3] : nullptr);
+	if (result) *result = bytes;
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(saveDataPack)
+
+TJS_BEGIN_NATIVE_METHOD_DECL(loadDataPack)
+{
+	if (numparams < 1) return TJS_E_BADPARAMCOUNT;
+	if (param[0]->Type() != tvtString && param[0]->Type() != tvtOctet)
+		return TJS_E_INVALIDPARAM;
+	const auto value = TVPLoadDataPack(*param[0], numparams > 1 ? param[1] : nullptr);
+	if (result) *result = value;
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(loadDataPack)
+
+TJS_BEGIN_NATIVE_METHOD_DECL(makeDataPackDigest)
+{
+	if (numparams < 1) return TJS_E_BADPARAMCOUNT;
+	if (result)
+	{
+		const tTJSVariant empty;
+		*result = TVPMakeDataPackDigest(*param[0],
+			numparams > 1 ? static_cast<tjs_uint32>(param[1]->AsInteger()) : 0,
+			numparams > 2 ? *param[2] : empty,
+			numparams > 3 ? static_cast<int>(param[3]->AsInteger()) : 0);
+	}
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(makeDataPackDigest)
+
+TJS_BEGIN_NATIVE_METHOD_DECL(makeDataPackThumb)
+{
+	if (numparams < 1) return TJS_E_BADPARAMCOUNT;
+	tTJSVariant image;
+	if (numparams > 1 && param[1]->Type() == tvtOctet)
+		image = TVPDecodeDataPackThumb(*param[0], *param[1]);
+	else
+		image = TVPMakeDataPackThumb(*param[0],
+			numparams > 1 && param[1]->Type() != tvtVoid ? ttstr(*param[1]) : ttstr(TJS_W("png")),
+			numparams > 2 && param[2]->Type() != tvtVoid ? static_cast<int>(param[2]->AsInteger()) : -1,
+			numparams > 3 && param[3]->Type() != tvtVoid ? static_cast<int>(param[3]->AsInteger()) : 3);
+	if (result) *result = image;
+	return TJS_S_OK;
+}
+TJS_END_NATIVE_STATIC_METHOD_DECL(makeDataPackThumb)
+#endif
+
 //-- methods
 
 //----------------------------------------------------------------------
@@ -1828,6 +1898,27 @@ TJS_BEGIN_NATIVE_METHOD_DECL(/*func. name*/execStorage)
 			KRKRNS_LOG("[compat] game loaded %s -> reinstalling namespace", base.c_str());
 			TVPExecuteStorage(ttstr(TJS_W("file://?/romfs:/compat/system/k2compat_reinstall.tjs")),
 				nullptr, nullptr, false, nullptr);
+		}
+		else if (base == "win32dialog.tjs")
+		{
+			// A script can install its own messageBox before loading the
+			// dialog wrapper. Fill only the missing default button constant.
+			tTJSVariant dialog, member;
+			auto *global = TVPScriptEngine->GetGlobalNoAddRef();
+			const auto flags = TJS_IGNOREPROP | TJS_MEMBERMUSTEXIST;
+			if (TJS_SUCCEEDED(global->PropGet(flags, TJS_W("WIN32Dialog"), nullptr, &dialog, global)) &&
+				dialog.Type() == tvtObject && dialog.AsObjectNoAddRef())
+			{
+				auto *obj = dialog.AsObjectNoAddRef();
+				if (TJS_SUCCEEDED(obj->PropGet(flags, TJS_W("messageBox"), nullptr, &member, obj)) &&
+					member.Type() == tvtObject &&
+					obj->PropGet(flags, TJS_W("MB_OK"), nullptr, &member, obj) == TJS_E_MEMBERNOTFOUND)
+				{
+					const tTJSVariant ok(tjs_int(0));
+					obj->PropSet(TJS_MEMBERENSURE | TJS_STATICMEMBER | TJS_IGNOREPROP,
+						TJS_W("MB_OK"), nullptr, &ok, obj);
+				}
+			}
 		}
 	}
 #endif
@@ -2458,8 +2549,42 @@ TJS_END_NATIVE_STATIC_PROP_DECL(textEncoding)
 //----------------------------------------------------------------------
 
 	TJS_END_NATIVE_MEMBERS
+#ifdef __SWITCH__
+	tTJSVariant method;
+	if (TJS_SUCCEEDED(inherited::PropGet(TJS_IGNOREPROP, TJS_W("saveDataPack"), nullptr, &method, this)))
+		NativeSaveDataPack = tTJSVariant(method.AsObjectNoAddRef(), nullptr);
+#endif
 }
 //---------------------------------------------------------------------------
+#ifdef __SWITCH__
+// KAG caches its bookmark format on the first typeof probe. Existing BMP/KDT
+// slots would become invisible if that probe switched the save extension.
+// Keep normal reads, direct calls and installed plug-in replacements intact.
+tjs_error TJS_INTF_METHOD tTJSNC_Scripts::PropGet(tjs_uint32 flag,
+	const tjs_char *membername, tjs_uint32 *hint, tTJSVariant *result, iTJSDispatch2 *objthis)
+{
+	const auto status = inherited::PropGet(flag, membername, hint, result, objthis);
+	if (TJS_FAILED(status) || !(flag & TJS_MEMBERMUSTEXIST) || !membername ||
+		TJS_strcmp(membername, TJS_W("saveDataPack")) != 0 || !result ||
+		result->Type() != tvtObject || NativeSaveDataPack.Type() != tvtObject ||
+		result->AsObjectNoAddRef() != NativeSaveDataPack.AsObjectNoAddRef())
+		return status;
+	if (TVPNativeDataPath != BookmarkDirectory)
+	{
+		std::string path;
+		UseStandardBookmarks = TVPUtf16ToUtf8(path, TVPNativeDataPath) &&
+			TVPHasStandardBookmarks(path);
+		BookmarkDirectory = TVPNativeDataPath;
+	}
+	if (UseStandardBookmarks)
+	{
+		result->Clear();
+		return TJS_E_MEMBERNOTFOUND;
+	}
+	return status;
+}
+#endif
+
 tTJSNativeInstance * tTJSNC_Scripts::CreateNativeInstance()
 {
 	// this class cannot create an instance

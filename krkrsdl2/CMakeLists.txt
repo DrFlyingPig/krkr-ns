@@ -648,6 +648,10 @@ pkg_check_modules(SWITCH_PNG REQUIRED IMPORTED_TARGET libpng16)
 # modern games commonly use PSB/PIMG UI archives containing PNG/TLG/WebP.
 list(APPEND KRKRSDL2COMMON_SRC
 external/tinyxml2/tinyxml2.cpp
+external/krkrz/base/DataPack.cpp
+external/krkrz/base/DataPackCrypt.cpp
+external/krkrz/base/DataPackImage.cpp
+external/krkrz/base/DataPackThumb.cpp
 src/core/sdl2/ReferenceRendererConfig.cpp
 src/core/base/sdl2/XP3ExtractionFilter.cpp
 external/krkrz/visual/MenuItemIntf.cpp
@@ -725,6 +729,10 @@ file(GLOB_RECURSE KRKRNS_NATIVE_EMOTE_SRC CONFIGURE_DEPENDS
     ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/core/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/gpu/*.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../emote-native/replacement/emoteplayer/src/host/*.cpp)
+# The main engine already builds zlib. Enable the same MDF decoder as the
+# standalone player without changing compile flags on unrelated sources.
+set_property(SOURCE ${KRKRNS_NATIVE_EMOTE_SRC} APPEND PROPERTY
+    COMPILE_DEFINITIONS EMOTEPLAYER_HAVE_ZLIB=1)
 list(APPEND KRKRSDL2COMMON_SRC ${KRKRNS_NATIVE_EMOTE_SRC})
 list(APPEND KRKRSDL2COMMON_SRC
 src/core/sound/sdl2/VorbisWaveDecoder.cpp
@@ -780,6 +788,7 @@ list(APPEND KRKRSDL2_LIBS
 	PkgConfig::SDL2
 	PkgConfig::VORBIS_STACK
 	PkgConfig::SWITCH_PNG
+	lz4
 	webp
 	GLESv2
 )
